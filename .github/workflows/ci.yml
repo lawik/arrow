@@ -4,18 +4,29 @@
 #
 # CI for arrow.
 #
-# Six jobs:
+# Seven jobs:
 #
 #   reuse       — REUSE (SPDX licensing metadata) compliance lint.
 #   lint        — compile (warnings as errors), format, credo, unused
 #                 deps, hex.audit, spellcheck. The `mix check` alias
 #                 minus dialyzer, split into steps for readable failures.
-#   test        — `mix test` with NO corpus: the fresh-clone experience.
+#   codegen     — `mix flatbuf.check`: regenerates the FlatBuffers
+#                 metadata codec from priv/fbs and fails when
+#                 lib/arrow/ipc/flatbuf.ex differs from the result.
+#   test        — `mix test` with NO corpus: the fresh-clone experience,
+#                 on every supported Elixir/OTP pair (mix.exs says
+#                 `~> 1.18`). ZSTD decompression needs OTP 28; on OTP 27
+#                 the suite asserts the `:unsupported` error instead.
 #   conformance — pinned apache/arrow-testing corpus (cached) and
 #                 `mix test --include fixtures`.
 #   dialyzer    — success typing, with the PLT cached.
 #   archery     — upstream `archery integration` driving the bin/ shims
 #                 as producer and consumer against the gold files.
+#
+# FLATBUF: the :dev environment depends on lawik/flatbuf (the codec
+# generator) as a git dependency pinned to a commit in mix.exs, until
+# flatbuf 0.2.0 is on Hex. The test and conformance jobs run in :test,
+# which does not have the dependency.
 #
 # ARROW_TESTING_REVISION must match REVISION in
 # scripts/fetch_fixtures.sh — bump the cache key when bumping the
@@ -65,6 +76,7 @@ jobs:
           restore-keys: |
             lint-${{ runner.os }}-${{ steps.beam.outputs.elixir-version }}-${{ steps.beam.outputs.otp-version }}-
 
+
       - run: mix deps.get
       - run: mix hex.audit
       - run: mix compile --warnings-as-errors --force
@@ -73,9 +85,11 @@ jobs:
       - run: mix deps.unlock --check-unused
       - run: mix spellweaver.check
 
-  test:
-    # No corpus: the suite must still pass on a fresh clone, with the
-    # fixture tiers excluded by default.
+  codegen:
+    # The generated codec must be what the vendored schemas and the
+    # flags in mix.exs (@flatbuf_args) produce. Runs on the pinned
+    # toolchain only: the generator formats its output with the running
+    # Elixir's formatter.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -93,11 +107,54 @@ jobs:
           path: |
             deps
             _build
+          key: lint-${{ runner.os }}-${{ steps.beam.outputs.elixir-version }}-${{ steps.beam.outputs.otp-version }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            lint-${{ runner.os }}-${{ steps.beam.outputs.elixir-version }}-${{ steps.beam.outputs.otp-version }}-
+
+
+      - run: mix deps.get
+      - run: mix flatbuf.check
+
+  test:
+    # No corpus: the suite must still pass on a fresh clone, with the
+    # fixture tiers excluded by default. MIX_ENV=test has no flatbuf
+    # dependency, so nothing else needs checking out.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: "1.18"
+            otp: "27"
+          - elixir: "1.19"
+            otp: "28"
+          - elixir: "1.20"
+            otp: "29"
+    name: test (Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }})
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up BEAM
+        id: beam
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
+
+      - name: Cache deps and build
+        uses: actions/cache@v5
+        with:
+          path: |
+            deps
+            _build
           key: test-${{ runner.os }}-${{ steps.beam.outputs.elixir-version }}-${{ steps.beam.outputs.otp-version }}-${{ hashFiles('mix.lock') }}
           restore-keys: |
             test-${{ runner.os }}-${{ steps.beam.outputs.elixir-version }}-${{ steps.beam.outputs.otp-version }}-
 
       - run: mix deps.get
+      - run: mix compile --warnings-as-errors
+        env:
+          MIX_ENV: test
       - run: mix test
 
   conformance:
@@ -169,13 +226,14 @@ jobs:
           restore-keys: |
             plt-${{ runner.os }}-${{ steps.beam.outputs.elixir-version }}-${{ steps.beam.outputs.otp-version }}-
 
+
       - run: mix deps.get
       - run: mix dialyzer
 
   archery:
     # Cross-language integration via upstream archery, per
     # integration/README.md. The shims run `mix` in :dev, so this job
-    # compiles dev (including the flatbuf git dep).
+    # compiles dev (including the flatbuf git dependency).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -202,6 +260,7 @@ jobs:
         with:
           path: priv/arrow-testing
           key: arrow-testing-${{ env.ARROW_TESTING_REVISION }}
+
 
       - run: mix deps.get
       - run: mix compile
@@ -237,5 +296,6 @@ jobs:
           ARROW_ELIXIR_PATH=$GITHUB_WORKSPACE archery integration --run-ipc --with-elixir=1 \
             --gold-dirs=$GOLD/0.17.1 \
             --gold-dirs=$GOLD/1.0.0-littleendian \
+            --gold-dirs=$GOLD/2.0.0-compression \
             --gold-dirs=$GOLD/4.0.0-shareddict \
             --gold-dirs=$GOLD/cpp-21.0.0

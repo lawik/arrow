@@ -20,27 +20,40 @@ defmodule Arrow.Ipc.Body do
   alignment padding. It does not own the FlatBuffers encoding of those
   descriptors — that's the internal `Ipc.Metadata` module.
 
-  ## Per-type buffer layout
+  ## Per-layout buffer set
 
-      Null              0 buffers, 1 node
-      Bool              [validity, values]  (both bitmaps)
-      Int*/UInt*/Float* [validity, values]
-      Date32/Date64     [validity, values]
-      Timestamp         [validity, values]
-      Time32/Time64     [validity, values]
-      Duration          [validity, values]
-      Decimal128        [validity, values]
-      FixedSizeBinary   [validity, values]
-      Utf8/Binary       [validity, offsets, values]
-      List              [validity, offsets]  + 1 child array
-      FixedSizeList     [validity]           + 1 child array
-      Struct            [validity]           + N child arrays
-      Map               [validity, offsets]  + 1 entries struct array
+  Which buffers an array contributes is decided by the layout of its type
+  (`Arrow.Type.layout/1`); every array contributes one node.
+
+      :null             0 buffers
+      :bool             [validity, values]  (both bitmaps)
+      :fixed_width      [validity, values]
+      :variable_binary  [validity, offsets, values]
+      :list             [validity, offsets]  + 1 child array
+      :fixed_size_list  [validity]           + 1 child array
+      :struct           [validity]           + N child arrays
+
+  A dictionary-encoded column contributes the node and buffers of its
+  indices array; the dictionary values travel separately.
+
+  ## Copies
+
+  Encoding never copies buffer contents: the body returned by
+  `encode_to_iodata/1` is a list of the caller's own buffer binaries
+  interleaved with alignment padding. Decoding never copies either: the
+  buffers of a decoded array are sub-binaries of the body.
+
+  ## Validation
+
+  Both directions run `Arrow.validate/2`. `encode_to_iodata/1` raises
+  `ArgumentError` for a batch that fails it; `decode/6` raises
+  `Arrow.DecodeError` (kind `:malformed`) when the descriptors point
+  outside the body, when there are too few or too many of them for the
+  schema, or when the arrays they describe fail validation.
   """
 
-  alias Arrow.{Array, Field, RecordBatch, Schema}
-
   @alignment 8
+  @default_max_rows 2_147_483_647
 
   @typedoc "FieldNode descriptor — a per-array stats entry."
   @type node_desc :: %{length: non_neg_integer(), null_count: non_neg_integer()}
@@ -56,643 +69,538 @@ defmodule Arrow.Ipc.Body do
           body: binary()
         }
 
-  @doc """
-  Walks `batch`'s columns and produces the body bytes plus the parallel
-  `nodes` and `buffers` lists.
+  @typedoc """
+  The result of `encode_to_iodata/1`: descriptors plus the body as iodata
+  and its size in bytes.
   """
-  @spec encode(RecordBatch.t()) :: encoded()
-  def encode(%RecordBatch{schema: schema, length: row_count, columns: columns}) do
-    if length(columns) != length(schema.fields) do
-      raise ArgumentError, "column count does not match schema field count"
+  @type encoded_iodata :: %{
+          length: non_neg_integer(),
+          nodes: [node_desc()],
+          buffers: [buffer_desc()],
+          body: iodata(),
+          body_length: non_neg_integer()
+        }
+
+  @typedoc """
+  Options of `decode/6` and `decode_array_buffers/5`:
+
+  - `:validate` — the `Arrow.validate/2` level to check the result at
+    (default `:basic`);
+  - `:dictionaries` — the dictionary registry the `:full` level checks
+    indices against;
+  - `:max_rows` — the largest length a batch or any array in it may
+    declare (default #{@default_max_rows}, the largest every Arrow
+    implementation has to support), or `:infinity`;
+  - `:copy` — whether to copy every buffer out of the body
+    (`Arrow.Array.copy/1`; default `false`).
+
+  `:max_message_size` may be present as well; it is the business of the
+  callers.
+  """
+  @type decode_opts :: [
+          validate: :basic | :full,
+          dictionaries: %{optional(non_neg_integer()) => Arrow.Array.t()} | nil,
+          max_rows: pos_integer() | :infinity,
+          copy: boolean(),
+          max_message_size: pos_integer() | :infinity
+        ]
+
+  @doc false
+  # Checks the options the public decoders (`Arrow.Ipc.Stream`,
+  # `Arrow.Ipc.File`) pass through to this module and fills in their
+  # defaults. Raises `ArgumentError`.
+  @spec decode_options!(keyword()) :: decode_opts()
+  def decode_options!(opts) do
+    opts =
+      Keyword.validate!(opts,
+        validate: :basic,
+        max_rows: @default_max_rows,
+        copy: false,
+        max_message_size: :infinity
+      )
+
+    check_limit!(:max_rows, opts[:max_rows])
+    check_limit!(:max_message_size, opts[:max_message_size])
+
+    cond do
+      opts[:validate] not in [:basic, :full] ->
+        raise ArgumentError, ":validate must be :basic or :full, got #{inspect(opts[:validate])}"
+
+      not is_boolean(opts[:copy]) ->
+        raise ArgumentError, ":copy must be a boolean, got #{inspect(opts[:copy])}"
+
+      true ->
+        opts
     end
+  end
 
-    {nodes_rev, bufs_rev, body_iolist, _total} =
-      Enum.reduce(columns, {[], [], [], 0}, fn array, acc ->
-        encode_array(array, acc)
-      end)
+  defp check_limit!(_name, :infinity), do: :ok
+  defp check_limit!(_name, limit) when is_integer(limit) and limit > 0, do: :ok
 
-    %{
-      length: row_count,
-      nodes: Enum.reverse(nodes_rev),
-      buffers: Enum.reverse(bufs_rev),
-      body: IO.iodata_to_binary(body_iolist)
-    }
+  defp check_limit!(name, other) do
+    raise ArgumentError,
+          "#{inspect(name)} must be a positive integer or :infinity, got #{inspect(other)}"
   end
 
   @doc """
-  Encodes a single array's buffers (no surrounding RecordBatch). Used by
+  Walks `batch`'s columns and produces the body plus the parallel `nodes`
+  and `buffers` lists. The body is iodata made of the batch's own buffer
+  binaries and padding; nothing is copied.
+
+  Raises `ArgumentError` when the batch does not pass `Arrow.validate/1`.
+  """
+  @spec encode_to_iodata(Arrow.record_batch()) :: encoded_iodata()
+  def encode_to_iodata(batch) do
+    validate!(batch, [])
+    acc = Enum.reduce(batch.columns, {[], [], [], 0}, &encode_array/2)
+    Map.put(finish_encode(acc), :length, batch.length)
+  end
+
+  @doc """
+  Like `encode_to_iodata/1`, with the body flattened into one binary
+  (which copies it once).
+  """
+  @spec encode(Arrow.record_batch()) :: encoded()
+  def encode(batch), do: batch |> encode_to_iodata() |> flatten_body()
+
+  @doc """
+  Encodes a single array's buffers (no surrounding record batch). Used by
   the IPC layer to produce a DictionaryBatch body.
+
+  Raises `ArgumentError` when the array does not pass `Arrow.validate/2`
+  — against `field` when one is given, otherwise against its own type.
+  """
+  @spec encode_array_to_iodata(Arrow.Array.t(), Arrow.field() | nil) :: %{
+          nodes: [node_desc()],
+          buffers: [buffer_desc()],
+          body: iodata(),
+          body_length: non_neg_integer()
+        }
+  def encode_array_to_iodata(array, field \\ nil) do
+    validate!(array, field: field)
+    finish_encode(encode_array(array, {[], [], [], 0}))
+  end
+
+  @doc """
+  Like `encode_array_to_iodata/2`, with the body flattened into one binary.
   """
   @spec encode_array(Arrow.Array.t()) ::
           %{nodes: [node_desc()], buffers: [buffer_desc()], body: binary()}
-  def encode_array(array) when is_struct(array) do
-    {nodes_rev, bufs_rev, body_iolist, _total} = encode_array(array, {[], [], [], 0})
-
-    %{
-      nodes: Enum.reverse(nodes_rev),
-      buffers: Enum.reverse(bufs_rev),
-      body: IO.iodata_to_binary(body_iolist)
-    }
-  end
+  def encode_array(array), do: array |> encode_array_to_iodata() |> flatten_body()
 
   @doc """
   Decodes a single array out of pre-extracted descriptors + body bytes.
   Used by the IPC layer for DictionaryBatch decoding.
+
+  Raises `Arrow.DecodeError`, see `decode/6`.
   """
-  @spec decode_array_buffers(Field.t(), [node_desc()], [buffer_desc()], binary()) ::
+  @spec decode_array_buffers(
+          Arrow.field(),
+          [node_desc()],
+          [buffer_desc()],
+          binary(),
+          decode_opts()
+        ) ::
           Arrow.Array.t()
-  def decode_array_buffers(%Field{} = field, nodes, buffers, body) do
-    {array, [], []} = decode_array(field, nodes, buffers, body)
-    array
+  def decode_array_buffers(field, nodes, buffers, body, opts \\ []) when is_binary(body) do
+    check_rows!(nodes, max_rows(opts))
+    {array, rest} = decode_array(field, {nodes, buffers}, body)
+    check_consumed!(rest)
+    check_decoded!(array, [field: field] ++ validate_opts(opts))
+    if opts[:copy], do: Arrow.Array.copy(array), else: array
   end
 
   @doc """
   Reverses `encode/1`: takes the schema, row count, and the descriptor +
   body produced by an encoder (ours or another implementation), and
-  reconstructs the `RecordBatch`.
-  """
-  @spec decode(Schema.t(), non_neg_integer(), [node_desc()], [buffer_desc()], binary()) ::
-          RecordBatch.t()
-  def decode(%Schema{fields: fields} = schema, length, nodes, buffers, body) do
-    {columns, [], []} =
-      Enum.reduce(fields, {[], nodes, buffers}, fn field, {acc, ns, bs} ->
-        {array, ns2, bs2} = decode_array(field, ns, bs, body)
-        {[array | acc], ns2, bs2}
-      end)
+  reconstructs the record batch. The buffers of the result are
+  sub-binaries of `body`, unless the `:copy` option is set.
 
-    %RecordBatch{
-      schema: schema,
-      length: length,
-      columns: Enum.reverse(columns)
-    }
+  Raises `Arrow.DecodeError`: kind `:unsupported` for a type whose
+  parameters this library has no layout for and for a length beyond
+  `:max_rows`, kind `:malformed` for everything else (see the module
+  documentation).
+  """
+  @spec decode(
+          Arrow.schema(),
+          non_neg_integer(),
+          [node_desc()],
+          [buffer_desc()],
+          binary(),
+          decode_opts()
+        ) :: Arrow.record_batch()
+  def decode(%{fields: fields} = schema, length, nodes, buffers, body, opts \\ [])
+      when is_binary(body) do
+    check_rows!([%{length: length} | nodes], max_rows(opts))
+    {columns, rest} = Enum.map_reduce(fields, {nodes, buffers}, &decode_array(&1, &2, body))
+    check_consumed!(rest)
+    batch = %{schema: schema, length: length, columns: columns}
+    check_decoded!(batch, validate_opts(opts))
+    if opts[:copy], do: %{batch | columns: Enum.map(columns, &Arrow.Array.copy/1)}, else: batch
   end
 
   ## ---------------------------------------------------------------------
   ## Encode walk
   ## ---------------------------------------------------------------------
 
-  defp encode_array(%Array.Null{length: n}, {ns, bs, body, off}) do
+  defp validate!(subject, opts) do
+    case Arrow.validate(subject, opts) do
+      :ok -> :ok
+      {:error, reason} -> raise ArgumentError, "cannot encode: " <> reason
+    end
+  end
+
+  defp finish_encode({nodes_rev, buffers_rev, body_rev, total}) do
+    %{
+      nodes: Enum.reverse(nodes_rev),
+      buffers: Enum.reverse(buffers_rev),
+      body: Enum.reverse(body_rev),
+      body_length: total
+    }
+  end
+
+  defp flatten_body(%{body: body} = encoded) do
+    encoded |> Map.delete(:body_length) |> Map.put(:body, IO.iodata_to_binary(body))
+  end
+
+  # The body for a dictionary-encoded column is just the indices. The
+  # dictionary values travel separately as a DictionaryBatch.
+  defp encode_array(%{dictionary_id: _, indices: indices}, acc), do: encode_array(indices, acc)
+
+  defp encode_array(%{type: type} = array, acc) do
+    {layout, param} = Arrow.physical(type)
+    encode_layout(layout, param, array, acc)
+  end
+
+  # Every buffer is written at exactly the size its array's length calls
+  # for (validation guarantees it is at least that long); only the values
+  # of a variable-size binary array are written whole.
+  defp encode_layout(:null, _param, %{length: n}, {ns, bs, body, off}) do
     {[node(n, n) | ns], bs, body, off}
   end
 
-  defp encode_array(%Array.Dictionary{indices: indices}, acc) do
-    # The body for a dictionary-encoded column is just the indices.
-    # The dictionary values travel separately as a DictionaryBatch.
-    encode_array(indices, acc)
-  end
-
-  defp encode_array(%Array.Bool{} = a, acc) do
+  defp encode_layout(:bool, _param, a, acc) do
     acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
+    |> push_node_and_validity(a)
     |> push_buffer(a.values, bitmap_size(a.length))
   end
 
-  defp encode_array(%mod{} = a, acc)
-       when mod in [
-              Array.Int8,
-              Array.Int16,
-              Array.Int32,
-              Array.Int64,
-              Array.UInt8,
-              Array.UInt16,
-              Array.UInt32,
-              Array.UInt64,
-              Array.Float32,
-              Array.Float64,
-              Array.Date32,
-              Array.Date64,
-              Array.Timestamp,
-              Array.Duration
-            ] do
+  defp encode_layout(:fixed_width, width, a, acc) do
     acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
+    |> push_node_and_validity(a)
+    |> push_buffer(a.values, a.length * width)
+  end
+
+  defp encode_layout(:variable_binary, width, a, acc) do
+    acc
+    |> push_node_and_validity(a)
+    |> push_buffer(a.offsets, (a.length + 1) * width)
     |> push_buffer(a.values, byte_size(a.values))
   end
 
-  defp encode_array(%Array.Time32{} = a, acc) do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%Array.Time64{} = a, acc) do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%mod{} = a, acc)
-       when mod in [
-              Array.IntervalYearMonth,
-              Array.IntervalDayTime,
-              Array.IntervalMonthDayNano
-            ] do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%mod{} = a, acc)
-       when mod in [Array.Decimal32, Array.Decimal64, Array.Decimal128, Array.Decimal256] do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%Array.FixedSizeBinary{} = a, acc) do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%Array.Utf8{} = a, acc) do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.offsets, byte_size(a.offsets))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%Array.Binary{} = a, acc) do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.offsets, byte_size(a.offsets))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%Array.LargeUtf8{} = a, acc) do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.offsets, byte_size(a.offsets))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%Array.LargeBinary{} = a, acc) do
-    acc
-    |> push_node(a.length, a.null_count)
-    |> push_buffer(a.validity, bitmap_size(a.length))
-    |> push_buffer(a.offsets, byte_size(a.offsets))
-    |> push_buffer(a.values, byte_size(a.values))
-  end
-
-  defp encode_array(%Array.LargeList{} = a, acc) do
+  defp encode_layout(:list, width, a, acc) do
     encode_array(
       a.values,
       acc
-      |> push_node(a.length, a.null_count)
-      |> push_buffer(a.validity, bitmap_size(a.length))
-      |> push_buffer(a.offsets, byte_size(a.offsets))
+      |> push_node_and_validity(a)
+      |> push_buffer(a.offsets, (a.length + 1) * width)
     )
   end
 
-  defp encode_array(%Array.List{} = a, acc) do
-    encode_array(
-      a.values,
-      acc
-      |> push_node(a.length, a.null_count)
-      |> push_buffer(a.validity, bitmap_size(a.length))
-      |> push_buffer(a.offsets, byte_size(a.offsets))
-    )
+  defp encode_layout(:fixed_size_list, _param, a, acc) do
+    encode_array(a.values, push_node_and_validity(acc, a))
   end
 
-  defp encode_array(%Array.FixedSizeList{} = a, acc) do
-    encode_array(
-      a.values,
-      acc
-      |> push_node(a.length, a.null_count)
-      |> push_buffer(a.validity, bitmap_size(a.length))
-    )
+  defp encode_layout(:struct, _param, a, acc) do
+    Enum.reduce(a.children, push_node_and_validity(acc, a), &encode_array/2)
   end
-
-  defp encode_array(%Array.Struct{} = a, acc) do
-    encode_children(
-      a.children,
-      acc
-      |> push_node(a.length, a.null_count)
-      |> push_buffer(a.validity, bitmap_size(a.length))
-    )
-  end
-
-  defp encode_array(%Array.Map{} = a, acc) do
-    encode_array(
-      a.values,
-      acc
-      |> push_node(a.length, a.null_count)
-      |> push_buffer(a.validity, bitmap_size(a.length))
-      |> push_buffer(a.offsets, byte_size(a.offsets))
-    )
-  end
-
-  defp encode_children([child | rest], acc) do
-    encode_children(rest, encode_array(child, acc))
-  end
-
-  defp encode_children([], acc), do: acc
-
-  ## ---------------------------------------------------------------------
-  ## Encode helpers
-  ## ---------------------------------------------------------------------
 
   defp node(length, null_count), do: %{length: length, null_count: null_count}
 
-  defp push_node({ns, bs, body, off}, length, null_count) do
-    {[node(length, null_count) | ns], bs, body, off}
+  defp push_node_and_validity({ns, bs, body, off}, a) do
+    push_buffer(
+      {[node(a.length, a.null_count) | ns], bs, body, off},
+      a.validity,
+      bitmap_size(a.length)
+    )
   end
 
+  # Omitted buffer (typically validity for null_count = 0). The Arrow spec
+  # still requires an entry in the buffers vector; record it as a
+  # zero-length buffer at the current offset.
   defp push_buffer({ns, bs, body, off}, nil, _len) do
-    # Omitted buffer (typically validity for null_count = 0). The Arrow spec
-    # still requires an entry in the buffers vector; record it as a zero-length
-    # buffer at the current offset.
     {ns, [%{offset: off, length: 0} | bs], body, off}
   end
 
-  defp push_buffer({ns, bs, body, off}, bin, len) do
-    # The descriptor records `len` and the walk advances by `len + pad`,
-    # so the appended bytes must be exactly `len` or every subsequent
-    # buffer offset desynchronizes. Oversized binaries are spec-legal
-    # (e.g. alignment padding retained on a decoded foreign bitmap) and
-    # are truncated; undersized ones are a hard error.
-    case byte_size(bin) do
-      size when size < len ->
-        raise ArgumentError,
-              "buffer is #{size} bytes but its descriptor declares #{len}; " <>
-                "refusing to encode a desynchronized body"
+  defp push_buffer({ns, bs, body, off}, _bin, 0) do
+    {ns, [%{offset: off, length: 0} | bs], body, off}
+  end
 
-      size ->
-        data = if size > len, do: binary_part(bin, 0, len), else: bin
-        pad = padding(len)
-        new_body = [body, data, <<0::size(pad * 8)>>]
-        {ns, [%{offset: off, length: len} | bs], new_body, off + len + pad}
+  # The descriptor records `len` and the walk advances by `len + pad`, so
+  # exactly `len` bytes are appended. Validation guarantees the binary is
+  # at least that long; a longer one is spec-legal (alignment padding
+  # retained on a bitmap, say) and contributes a sub-binary — still no
+  # copy.
+  defp push_buffer({ns, bs, body, off}, bin, len) do
+    data = if byte_size(bin) > len, do: binary_part(bin, 0, len), else: bin
+    desc = %{offset: off, length: len}
+
+    case padding(len) do
+      0 -> {ns, [desc | bs], [data | body], off + len}
+      pad -> {ns, [desc | bs], [<<0::size(pad)-unit(8)>>, data | body], off + len + pad}
     end
   end
 
   defp bitmap_size(length), do: div(length + 7, 8)
 
-  defp padding(len) do
-    case rem(len, @alignment) do
-      0 -> 0
-      r -> @alignment - r
-    end
-  end
+  defp padding(len), do: rem(@alignment - rem(len, @alignment), @alignment)
 
   ## ---------------------------------------------------------------------
   ## Decode walk
   ## ---------------------------------------------------------------------
 
-  defp decode_array(
-         %Field{dictionary: %Arrow.Type.DictionaryEncoding{id: id, index_type: idx_type}},
-         nodes,
-         buffers,
+  defp validate_opts(opts) do
+    [
+      level: Keyword.get(opts, :validate, :basic),
+      dictionaries: Keyword.get(opts, :dictionaries)
+    ]
+  end
+
+  defp max_rows(opts), do: Keyword.get(opts, :max_rows, @default_max_rows)
+
+  # Row counts are checked before anything is decoded. Most arrays cannot
+  # declare more rows than the body has bits, but a null array, a struct
+  # without members or a list of zero-size items has no buffer whose size
+  # grows with its length: a few bytes can declare 2^62 rows, which
+  # nothing that walks the rows afterwards would survive.
+  defp check_rows!(_nodes, :infinity), do: :ok
+
+  defp check_rows!(nodes, max) do
+    Enum.each(nodes, fn
+      %{length: length} when is_integer(length) and length > max ->
+        unsupported!(
+          "an array or record batch of #{length} rows exceeds the decoder's :max_rows " <>
+            "of #{max} (the length is corrupt, or the limit needs raising)"
+        )
+
+      _node ->
+        :ok
+    end)
+  end
+
+  defp check_decoded!(subject, opts) do
+    case Arrow.validate(subject, opts) do
+      :ok -> :ok
+      {:error, reason} -> malformed!(reason)
+    end
+  end
+
+  defp check_consumed!({[], []}), do: :ok
+
+  defp check_consumed!({nodes, buffers}) do
+    malformed!(
+      "#{safe_length(nodes)} field nodes and #{safe_length(buffers)} buffers are left over " <>
+        "after decoding every field of the schema"
+    )
+  end
+
+  defp safe_length(list) when is_list(list), do: length(list)
+  defp safe_length(_other), do: "?"
+
+  # Decode the indices with the field's index type, then wrap them as a
+  # dictionary column.
+  defp decode_array(%{dictionary: %{id: id, index_type: index_type}} = field, descs, body) do
+    if not match?({:fixed_width, _}, Arrow.physical(index_type)) or index_type.name != :int do
+      unsupported!("dictionary index type #{inspect(index_type)} of field #{inspect(field.name)}")
+    end
+
+    indices_field = %{field | type: index_type, children: [], dictionary: nil}
+    {indices, descs} = decode_array(indices_field, descs, body)
+    {%{dictionary_id: id, indices: indices}, descs}
+  end
+
+  defp decode_array(%{type: type} = field, descs, body) do
+    case Arrow.physical(type) do
+      {layout, _param} ->
+        {node, descs} = pop_node!(descs, field)
+        decode_layout(layout, field, node, descs, body)
+
+      :error ->
+        unsupported!("type #{inspect(type)} of field #{inspect(field.name)}")
+    end
+  end
+
+  defp decode_layout(:null, %{type: type}, n, descs, _body) do
+    {%{type: type, length: n.length, null_count: n.length}, descs}
+  end
+
+  # The array maps are written out as literals, one per layout: maps built
+  # from a literal share one key tuple between all arrays of the layout.
+  defp decode_layout(layout, %{type: type} = field, n, {nodes, [v, d | buffers]}, body)
+       when layout in [:bool, :fixed_width] do
+    {%{
+       type: type,
+       length: n.length,
+       null_count: n.null_count,
+       validity: take_validity(body, v, n.null_count, field),
+       values: slice!(body, d, field)
+     }, {nodes, buffers}}
+  end
+
+  defp decode_layout(
+         :variable_binary,
+         %{type: type} = field,
+         n,
+         {nodes, [v, o, d | buffers]},
          body
        ) do
-    # Decode using the field's index type, then wrap in Dictionary.
-    # The field passed to the inner decoder must NOT carry the
-    # dictionary annotation, or we'd recurse forever.
-    inner_field = %Field{
-      name: "indices",
-      type: idx_type,
-      nullable: true,
-      children: [],
-      metadata: %{}
-    }
-
-    {indices, ns2, bs2} = decode_array(inner_field, nodes, buffers, body)
-    {%Array.Dictionary{dictionary_id: id, indices: indices}, ns2, bs2}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.Null{}}, [n | ns], bs, _body) do
-    {%Array.Null{length: n.length}, ns, bs}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.Bool{}}, [n | ns], [v, d | bs], body) do
-    {%Array.Bool{
+    {%{
+       type: type,
        length: n.length,
        null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_bitmap(body, d, n.length)
-     }, ns, bs}
+       validity: take_validity(body, v, n.null_count, field),
+       offsets: offsets!(body, o, n, field),
+       values: slice!(body, d, field)
+     }, {nodes, buffers}}
   end
 
-  defp decode_array(%Field{type: %Arrow.Type.Int{} = t}, [n | ns], [v, d | bs], body) do
-    {struct!(Arrow.Type.primitive_array_mod(t), %{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }), ns, bs}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.FloatingPoint{} = t}, [n | ns], [v, d | bs], body) do
-    {struct!(Arrow.Type.primitive_array_mod(t), %{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }), ns, bs}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.Date{unit: :day}}, [n | ns], [v, d | bs], body) do
-    {%Array.Date32{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }, ns, bs}
-  end
-
-  defp decode_array(
-         %Field{type: %Arrow.Type.Date{unit: :millisecond}},
-         [n | ns],
-         [v, d | bs],
+  # List, LargeList and Map (whose single child is the entries struct).
+  defp decode_layout(
+         :list,
+         %{type: type, children: [child_field]} = field,
+         n,
+         {nodes, [v, o | buffers]},
          body
        ) do
-    {%Array.Date64{
+    {child, descs} = decode_array(child_field, {nodes, buffers}, body)
+
+    {%{
+       type: type,
        length: n.length,
        null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }, ns, bs}
+       validity: take_validity(body, v, n.null_count, field),
+       offsets: offsets!(body, o, n, field),
+       values: child
+     }, descs}
   end
 
-  defp decode_array(
-         %Field{type: %Arrow.Type.Timestamp{unit: u, timezone: tz}},
-         [n | ns],
-         [v, d | bs],
+  defp decode_layout(
+         :fixed_size_list,
+         %{type: type, children: [child_field]} = field,
+         n,
+         {nodes, [v | buffers]},
          body
        ) do
-    {%Array.Timestamp{
-       unit: u,
-       timezone: tz,
+    {child, descs} = decode_array(child_field, {nodes, buffers}, body)
+
+    {%{
+       type: type,
        length: n.length,
        null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }, ns, bs}
+       validity: take_validity(body, v, n.null_count, field),
+       values: child
+     }, descs}
   end
 
-  defp decode_array(
-         %Field{type: %Arrow.Type.Time{bit_width: 32, unit: u}},
-         [n | ns],
-         [v, d | bs],
+  defp decode_layout(
+         :struct,
+         %{type: type, children: child_fields} = field,
+         n,
+         {nodes, [v | buffers]},
          body
        ) do
-    {%Array.Time32{
-       unit: u,
+    {children, descs} =
+      Enum.map_reduce(child_fields, {nodes, buffers}, &decode_array(&1, &2, body))
+
+    {%{
+       type: type,
        length: n.length,
        null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }, ns, bs}
+       validity: take_validity(body, v, n.null_count, field),
+       children: children
+     }, descs}
   end
 
-  defp decode_array(
-         %Field{type: %Arrow.Type.Time{bit_width: 64, unit: u}},
-         [n | ns],
-         [v, d | bs],
-         body
-       ) do
-    {%Array.Time64{
-       unit: u,
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }, ns, bs}
+  # A supported layout, but the descriptors or the field do not have the
+  # shape it requires: say which.
+  defp decode_layout(layout, %{children: children} = field, _n, {_nodes, buffers}, _body) do
+    needed = buffer_count(layout)
+
+    if layout in [:list, :fixed_size_list] and not match?([_], children) do
+      malformed!(
+        "field #{inspect(field.name)} of type #{inspect(field.type)} must have exactly one " <>
+          "child field, it has #{length(children)}"
+      )
+    end
+
+    malformed!(
+      "the record batch has too few buffers: field #{inspect(field.name)} of type " <>
+        "#{inspect(field.type)} needs #{needed}, #{safe_length(buffers)} are left"
+    )
   end
 
-  defp decode_array(%Field{type: %Arrow.Type.Interval{unit: u}}, [n | ns], [v, d | bs], body) do
-    array_mod =
-      case u do
-        :year_month -> Array.IntervalYearMonth
-        :day_time -> Array.IntervalDayTime
-        :month_day_nano -> Array.IntervalMonthDayNano
-      end
-
-    {struct!(array_mod, %{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }), ns, bs}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.Duration{unit: u}}, [n | ns], [v, d | bs], body) do
-    {%Array.Duration{
-       unit: u,
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }, ns, bs}
-  end
-
-  defp decode_array(
-         %Field{type: %Arrow.Type.Decimal{bit_width: bw, precision: p, scale: s} = t},
-         [n | ns],
-         [v, d | bs],
-         body
-       )
-       when bw in [32, 64, 128, 256] do
-    {struct!(Arrow.Type.primitive_array_mod(t), %{
-       precision: p,
-       scale: s,
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }), ns, bs}
-  end
-
-  defp decode_array(
-         %Field{type: %Arrow.Type.FixedSizeBinary{byte_width: bw}},
-         [n | ns],
-         [v, d | bs],
-         body
-       ) do
-    {%Array.FixedSizeBinary{
-       byte_width: bw,
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: take_slice(body, d)
-     }, ns, bs}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.Utf8{}}, [n | ns], [v, o, d | bs], body) do
-    {%Array.Utf8{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       offsets: take_slice(body, o),
-       values: take_slice(body, d)
-     }, ns, bs}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.Binary{}}, [n | ns], [v, o, d | bs], body) do
-    {%Array.Binary{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       offsets: take_slice(body, o),
-       values: take_slice(body, d)
-     }, ns, bs}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.LargeUtf8{}}, [n | ns], [v, o, d | bs], body) do
-    {%Array.LargeUtf8{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       offsets: take_slice(body, o),
-       values: take_slice(body, d)
-     }, ns, bs}
-  end
-
-  defp decode_array(%Field{type: %Arrow.Type.LargeBinary{}}, [n | ns], [v, o, d | bs], body) do
-    {%Array.LargeBinary{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       offsets: take_slice(body, o),
-       values: take_slice(body, d)
-     }, ns, bs}
-  end
-
-  defp decode_array(
-         %Field{type: %Arrow.Type.LargeList{}, children: [child_field]},
-         [n | ns],
-         [v, o | bs],
-         body
-       ) do
-    {child_array, ns2, bs2} = decode_array(child_field, ns, bs, body)
-
-    {%Array.LargeList{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       offsets: take_slice(body, o),
-       values: child_array
-     }, ns2, bs2}
-  end
-
-  defp decode_array(
-         %Field{type: %Arrow.Type.List{}, children: [child_field]},
-         [n | ns],
-         [v, o | bs],
-         body
-       ) do
-    {child_array, ns2, bs2} = decode_array(child_field, ns, bs, body)
-
-    {%Array.List{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       offsets: take_slice(body, o),
-       values: child_array
-     }, ns2, bs2}
-  end
-
-  defp decode_array(
-         %Field{type: %Arrow.Type.FixedSizeList{list_size: sz}, children: [child_field]},
-         [n | ns],
-         [v | bs],
-         body
-       ) do
-    {child_array, ns2, bs2} = decode_array(child_field, ns, bs, body)
-
-    {%Array.FixedSizeList{
-       list_size: sz,
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       values: child_array
-     }, ns2, bs2}
-  end
-
-  defp decode_array(
-         %Field{type: %Arrow.Type.Struct{}, children: child_fields},
-         [n | ns],
-         [v | bs],
-         body
-       ) do
-    {children_rev, ns2, bs2} =
-      Enum.reduce(child_fields, {[], ns, bs}, fn cf, {acc, nns, bbs} ->
-        {child, nns2, bbs2} = decode_array(cf, nns, bbs, body)
-        {[child | acc], nns2, bbs2}
-      end)
-
-    {%Array.Struct{
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       children: Enum.reverse(children_rev)
-     }, ns2, bs2}
-  end
-
-  defp decode_array(
-         %Field{type: %Arrow.Type.Map{keys_sorted: ks}, children: [entries_field]},
-         [n | ns],
-         [v, o | bs],
-         body
-       ) do
-    {entries_array, ns2, bs2} = decode_array(entries_field, ns, bs, body)
-
-    {%Array.Map{
-       keys_sorted: ks,
-       length: n.length,
-       null_count: n.null_count,
-       validity: take_validity(body, v, n.length, n.null_count),
-       offsets: take_slice(body, o),
-       values: entries_array
-     }, ns2, bs2}
-  end
-
-  defp decode_array(%Field{type: type}, _nodes, _buffers, _body) do
-    raise Arrow.DecodeError,
-      kind: :unsupported,
-      message: "Body.decode: unsupported array type #{inspect(type)}"
-  end
+  defp buffer_count(:variable_binary), do: 3
+  defp buffer_count(layout) when layout in [:bool, :fixed_width, :list], do: 2
+  defp buffer_count(layout) when layout in [:fixed_size_list, :struct], do: 1
 
   ## ---------------------------------------------------------------------
   ## Decode helpers
   ## ---------------------------------------------------------------------
 
-  defp take_validity(_body, _b, _row_count, 0), do: nil
+  defp pop_node!({[%{length: _, null_count: _} = node | nodes], buffers}, _field),
+    do: {node, {nodes, buffers}}
 
-  defp take_validity(_body, %{length: 0}, _row_count, null_count) do
-    # null_count is non-zero here (the clause above catches 0), so a
-    # zero-length validity buffer contradicts the FieldNode's claim.
-    raise Arrow.DecodeError,
-      kind: :malformed,
-      message: "validity buffer has zero declared length but the node claims #{null_count} nulls"
+  defp pop_node!(_descs, field) do
+    malformed!(
+      "the record batch has too few field nodes: none is left for field " <>
+        "#{inspect(field.name)} of type #{inspect(field.type)}"
+    )
   end
 
-  defp take_validity(body, %{offset: off, length: len}, _row_count, _null_count) do
-    binary_part(body, off, len)
+  # A validity buffer is only consulted when the node reports nulls.
+  defp take_validity(_body, _desc, 0, _field), do: nil
+
+  defp take_validity(_body, %{length: 0}, null_count, field) do
+    malformed!(
+      "validity buffer of field #{inspect(field.name)} has zero declared length but the " <>
+        "node claims #{null_count} nulls"
+    )
   end
 
-  defp take_bitmap(body, %{offset: off, length: len}, _row_count) when len > 0 do
-    binary_part(body, off, len)
+  defp take_validity(body, desc, _null_count, field), do: slice!(body, desc, field)
+
+  # Arrow allows a zero-row array to carry an empty offsets buffer where
+  # the layout otherwise calls for one entry; give it that entry so that
+  # every decoded offsets buffer holds `length + 1` of them.
+  defp offsets!(_body, %{length: 0}, %{length: 0}, %{type: type}) do
+    {_layout, width} = Arrow.physical(type)
+    <<0::size(width)-unit(8)>>
   end
 
-  defp take_bitmap(_body, %{length: 0}, 0), do: <<>>
+  defp offsets!(body, desc, _node, field), do: slice!(body, desc, field)
 
-  defp take_bitmap(_body, %{length: 0}, row_count) do
-    raise Arrow.DecodeError,
-      kind: :malformed,
-      message: "Bool values buffer has zero declared length but the node claims #{row_count} rows"
+  defp slice!(body, %{offset: offset, length: length}, _field)
+       when is_integer(offset) and is_integer(length) and offset >= 0 and length >= 0 and
+              offset + length <= byte_size(body) do
+    binary_part(body, offset, length)
   end
 
-  defp take_slice(body, %{offset: off, length: len}) do
-    binary_part(body, off, len)
+  defp slice!(body, %{offset: offset, length: length}, field) do
+    malformed!(
+      "a buffer of field #{inspect(field.name)} (offset #{inspect(offset)}, length " <>
+        "#{inspect(length)}) lies outside the #{byte_size(body)}-byte body"
+    )
+  end
+
+  defp slice!(_body, other, field) do
+    malformed!("invalid buffer descriptor for field #{inspect(field.name)}: #{inspect(other)}")
+  end
+
+  @spec malformed!(String.t()) :: no_return()
+  defp malformed!(message), do: raise(Arrow.DecodeError, kind: :malformed, message: message)
+
+  @spec unsupported!(String.t()) :: no_return()
+  defp unsupported!(what) do
+    raise Arrow.DecodeError, kind: :unsupported, message: "unsupported: " <> what
   end
 end

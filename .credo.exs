@@ -7,7 +7,7 @@
       name: "default",
       files: %{
         included: ["lib/"],
-        excluded: ["lib/arrow/ipc/flatbuf/"]
+        excluded: ["lib/arrow/ipc/flatbuf.ex"]
       },
       strict: true,
       checks: [

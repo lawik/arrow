@@ -5,7 +5,7 @@
 defmodule Arrow.Ipc.HardeningTest do
   @moduledoc """
   Regression tests for correctness hardening in the IPC layer:
-  compressed-body rejection, big-endian and Float16 schema rejection,
+  compressed bodies, big-endian and Float16 schema rejection,
   encode-side dictionary registry validation, push_buffer length
   invariants, validity/node consistency, duplicate Schema messages, and
   file Block continuation-marker verification.
@@ -13,8 +13,8 @@ defmodule Arrow.Ipc.HardeningTest do
 
   use ExUnit.Case, async: true
 
-  alias Arrow.{Array, Buffer, Field, RecordBatch, Schema, Type}
-  alias Arrow.Ipc.{Body, Flatbuf, Metadata}
+  alias Arrow.{Array, Buffer, Type}
+  alias Arrow.Ipc.{Body, Metadata}
 
   @golden Path.expand("../../golden", __DIR__)
 
@@ -23,22 +23,35 @@ defmodule Arrow.Ipc.HardeningTest do
   ## ---------------------------------------------------------------------
 
   describe "compressed record batch bodies" do
-    test "LZ4-compressed stream is rejected as unsupported" do
-      bin = File.read!(Path.join(@golden, "compressed.stream"))
+    # Rejected as unsupported before 0.2.0; decompressed since (see
+    # compression_test.exs for the full coverage).
+    for {name, mod} <- [
+          {"compressed.stream", Arrow.Ipc.Stream},
+          {"compressed.arrow", Arrow.Ipc.File}
+        ] do
+      test "LZ4-compressed #{name} is decoded" do
+        bin = File.read!(Path.join(@golden, unquote(name)))
+        assert {:ok, %{batches: [batch]}} = unquote(mod).decode(bin, validate: :full)
 
-      assert {:error, %Arrow.DecodeError{kind: :unsupported, message: msg}} =
-               Arrow.Ipc.Stream.decode(bin)
-
-      assert msg =~ "compressed record batch body"
+        assert Enum.map(batch.columns, &Array.to_list/1) == [
+                 [1, 2, nil, 4, 5],
+                 ["aaaa", "bbbb", nil, "cccc", "dddd"]
+               ]
+      end
     end
 
-    test "LZ4-compressed file is rejected as unsupported" do
-      bin = File.read!(Path.join(@golden, "compressed.arrow"))
+    test "a codec the format does not define is rejected as unsupported" do
+      bin = File.read!(Path.join(@golden, "compressed.stream"))
 
-      assert {:error, %Arrow.DecodeError{kind: :unsupported, message: msg}} =
-               Arrow.Ipc.File.decode(bin)
+      {:ok, [_schema, {:record_batch, _, _} | _], _} =
+        Arrow.Ipc.Stream.feed(Arrow.Ipc.Stream.decoder(), bin)
 
-      assert msg =~ "compressed record batch body"
+      e =
+        assert_raise(Arrow.DecodeError, fn ->
+          Arrow.Ipc.Compression.decompress_body(%{codec: nil, method: :BUFFER}, [], <<>>)
+        end)
+
+      assert e.kind == :unsupported
     end
   end
 
@@ -48,31 +61,31 @@ defmodule Arrow.Ipc.HardeningTest do
 
   describe "schema decoding rejections" do
     test "big-endian schema raises an unsupported Arrow.DecodeError" do
-      fb = %Flatbuf.Schema{endianness: :Big, fields: [], custom_metadata: [], features: []}
+      fb = %{endianness: :Big, fields: [], custom_metadata: [], features: []}
 
-      e = assert_raise(Arrow.DecodeError, fn -> Metadata.schema_from_fb_struct(fb) end)
+      e = assert_raise(Arrow.DecodeError, fn -> Metadata.schema_from_fb(fb) end)
       assert e.kind == :unsupported
       assert e.message =~ "big-endian"
     end
 
     test "Float16 (HALF precision) field raises an unsupported Arrow.DecodeError" do
-      fb_field = %Flatbuf.Field{
+      fb_field = %{
         name: "h",
         nullable: true,
-        type: {:FloatingPoint, %Flatbuf.FloatingPoint{precision: :HALF}},
+        type: {:FloatingPoint, %{precision: :HALF}},
         dictionary: nil,
         children: [],
         custom_metadata: []
       }
 
-      fb = %Flatbuf.Schema{
+      fb = %{
         endianness: :Little,
         fields: [fb_field],
         custom_metadata: [],
         features: []
       }
 
-      e = assert_raise(Arrow.DecodeError, fn -> Metadata.schema_from_fb_struct(fb) end)
+      e = assert_raise(Arrow.DecodeError, fn -> Metadata.schema_from_fb(fb) end)
       assert e.kind == :unsupported
       assert e.message =~ "HALF"
     end
@@ -84,19 +97,12 @@ defmodule Arrow.Ipc.HardeningTest do
 
   describe "dictionary-encoded field without registry entry" do
     defp dict_schema do
-      %Schema{
-        fields: [
-          %Field{
-            name: "d",
-            type: %Type.Utf8{},
-            nullable: true,
-            dictionary: %Type.DictionaryEncoding{
-              id: 7,
-              index_type: %Type.Int{bit_width: 8, signed: true}
-            }
-          }
-        ]
-      }
+      Arrow.schema([
+        Arrow.field("d", Type.utf8(),
+          nullable: true,
+          dictionary: Arrow.dictionary_encoding(7, Type.int8())
+        )
+      ])
     end
 
     test "Stream.encode raises when the registry is missing the id" do
@@ -117,7 +123,7 @@ defmodule Arrow.Ipc.HardeningTest do
       values = utf8(["a", "b"])
       bin = Arrow.Ipc.Stream.encode(dict_schema(), [], %{7 => values})
 
-      assert {:ok, %{dictionaries: %{7 => %Array.Utf8{length: 2}}}} =
+      assert {:ok, %{dictionaries: %{7 => %{type: %{name: :utf8}, length: 2}}}} =
                Arrow.Ipc.Stream.decode(bin)
     end
   end
@@ -126,18 +132,19 @@ defmodule Arrow.Ipc.HardeningTest do
   ## push_buffer length invariant
   ## ---------------------------------------------------------------------
 
-  describe "push_buffer length invariant" do
+  describe "buffer length invariant on encode" do
     test "undersized buffer raises (no silent body desync)" do
       # 9 rows need a 2-byte validity bitmap; hand it 1 byte.
-      arr = %Array.Int32{
-        length: 9,
-        null_count: 1,
-        validity: <<0xFF>>,
-        values: <<0::size(9 * 32)>>
-      }
+      arr =
+        Array.new(Type.int32(),
+          length: 9,
+          null_count: 1,
+          validity: <<0xFF>>,
+          values: <<0::size(9 * 32)>>
+        )
 
       e = assert_raise(ArgumentError, fn -> Body.encode_array(arr) end)
-      assert e.message =~ "descriptor declares"
+      assert e.message =~ "validity bitmap is 1 bytes, 9 slots require 2"
       refute e.message =~ "unsupported"
     end
 
@@ -149,28 +156,32 @@ defmodule Arrow.Ipc.HardeningTest do
       {validity, 1} = Buffer.pack_validity([1, 0, 1, 1, 1])
       padded_validity = validity <> <<0::size(7 * 8)>>
 
-      ints = %Array.Int32{
-        length: 5,
-        null_count: 1,
-        validity: padded_validity,
-        values: Buffer.pack_primitive([1, 0, 3, 4, 5], :int32)
-      }
+      ints =
+        Array.new(Type.int32(),
+          length: 5,
+          null_count: 1,
+          validity: padded_validity,
+          values: Buffer.pack_primitive([1, 0, 3, 4, 5], :int32)
+        )
 
       strings = utf8(["a", "bb", "ccc", "dddd", "eeeee"])
 
-      schema = %Schema{
-        fields: [
-          %Field{name: "i", type: %Type.Int{bit_width: 32, signed: true}},
-          %Field{name: "s", type: %Type.Utf8{}, nullable: false}
-        ]
-      }
+      schema =
+        Arrow.schema([
+          Arrow.field("i", Type.int32()),
+          Arrow.field("s", Type.utf8(), nullable: false)
+        ])
 
-      batch = %RecordBatch{schema: schema, length: 5, columns: [ints, strings]}
+      batch = Arrow.record_batch(schema, [ints, strings], length: 5)
 
       assert {:ok, %{batches: [decoded]}} =
                schema |> Arrow.Ipc.Stream.encode([batch]) |> Arrow.Ipc.Stream.decode()
 
-      assert [%Array.Int32{} = dec_ints, %Array.Utf8{} = dec_strings] = decoded.columns
+      assert [
+               %{type: %{name: :int, bit_width: 32, signed: true}} = dec_ints,
+               %{type: %{name: :utf8}} = dec_strings
+             ] = decoded.columns
+
       assert Buffer.unpack_validity(dec_ints.validity, 5) == [1, 0, 1, 1, 1]
       assert dec_ints.values == ints.values
       assert dec_strings.offsets == strings.offsets
@@ -184,9 +195,7 @@ defmodule Arrow.Ipc.HardeningTest do
 
   describe "zero-length buffers vs. node claims" do
     test "zero-length validity with null_count > 0 raises instead of fabricating a bitmap" do
-      schema = %Schema{
-        fields: [%Field{name: "i", type: %Type.Int{bit_width: 32, signed: true}}]
-      }
+      schema = Arrow.schema([Arrow.field("i", Type.int32())])
 
       nodes = [%{length: 4, null_count: 2}]
       buffers = [%{offset: 0, length: 0}, %{offset: 0, length: 16}]
@@ -201,29 +210,29 @@ defmodule Arrow.Ipc.HardeningTest do
     end
 
     test "zero-length Bool values buffer with rows raises" do
-      schema = %Schema{fields: [%Field{name: "b", type: %Type.Bool{}}]}
+      schema = Arrow.schema([Arrow.field("b", Type.bool())])
       nodes = [%{length: 3, null_count: 0}]
       buffers = [%{offset: 0, length: 0}, %{offset: 0, length: 0}]
 
-      assert_raise Arrow.DecodeError, ~r/Bool values buffer/, fn ->
-        Body.decode(schema, 3, nodes, buffers, <<>>)
-      end
+      e = assert_raise(Arrow.DecodeError, fn -> Body.decode(schema, 3, nodes, buffers, <<>>) end)
+      assert e.kind == :malformed
+      assert e.message =~ "values buffer is 0 bytes, 3 slots require 1"
     end
 
     test "legitimate paths survive: omitted validity and zero-row Bool" do
-      schema = %Schema{fields: [%Field{name: "b", type: %Type.Bool{}}]}
+      schema = Arrow.schema([Arrow.field("b", Type.bool())])
 
       # null_count == 0 with a zero-length validity buffer decodes to nil.
       nodes = [%{length: 3, null_count: 0}]
       buffers = [%{offset: 0, length: 0}, %{offset: 0, length: 8}]
       batch = Body.decode(schema, 3, nodes, buffers, <<0b101, 0::size(7 * 8)>>)
-      assert [%Array.Bool{length: 3, validity: nil}] = batch.columns
+      assert [%{type: %{name: :bool}, length: 3, validity: nil}] = batch.columns
 
       # A zero-row batch needs no bytes at all.
       nodes = [%{length: 0, null_count: 0}]
       buffers = [%{offset: 0, length: 0}, %{offset: 0, length: 0}]
       batch = Body.decode(schema, 0, nodes, buffers, <<>>)
-      assert [%Array.Bool{length: 0, validity: nil, values: <<>>}] = batch.columns
+      assert [%{type: %{name: :bool}, length: 0, validity: nil, values: <<>>}] = batch.columns
     end
   end
 
@@ -233,7 +242,7 @@ defmodule Arrow.Ipc.HardeningTest do
 
   describe "framing hardening" do
     test "a duplicate Schema message mid-stream is an error" do
-      schema = %Schema{fields: [%Field{name: "i", type: %Type.Int{bit_width: 32, signed: true}}]}
+      schema = Arrow.schema([Arrow.field("i", Type.int32())])
 
       bin = Arrow.Ipc.Stream.encode(schema, [])
       schema_frame = binary_part(bin, 0, byte_size(bin) - byte_size(Arrow.Ipc.Stream.eos()))
@@ -246,18 +255,17 @@ defmodule Arrow.Ipc.HardeningTest do
     end
 
     test "a file Block offset that misses the continuation marker is an error" do
-      schema = %Schema{
-        fields: [%Field{name: "i", type: %Type.Int{bit_width: 32, signed: true}}]
-      }
+      schema = Arrow.schema([Arrow.field("i", Type.int32())])
 
-      ints = %Array.Int32{
-        length: 3,
-        null_count: 0,
-        validity: nil,
-        values: Buffer.pack_primitive([1, 2, 3], :int32)
-      }
+      ints =
+        Array.new(Type.int32(),
+          length: 3,
+          null_count: 0,
+          validity: nil,
+          values: Buffer.pack_primitive([1, 2, 3], :int32)
+        )
 
-      batch = %RecordBatch{schema: schema, length: 3, columns: [ints]}
+      batch = Arrow.record_batch(schema, [ints], length: 3)
       file_bin = Arrow.Ipc.File.encode(schema, [batch])
 
       # The batch Block points just past magic + schema frame; zero out
@@ -266,7 +274,7 @@ defmodule Arrow.Ipc.HardeningTest do
       {_frame, schema_meta_len} = Arrow.Ipc.Stream.schema_message_frame(schema)
       block_offset = 8 + schema_meta_len
 
-      <<pre::binary-size(block_offset), _marker::binary-size(4), rest::binary>> = file_bin
+      <<pre::binary-size(^block_offset), _marker::binary-size(4), rest::binary>> = file_bin
       corrupt = pre <> <<0, 0, 0, 0>> <> rest
 
       assert {:ok, _} = Arrow.Ipc.File.decode(file_bin)
@@ -283,12 +291,12 @@ defmodule Arrow.Ipc.HardeningTest do
   ## ---------------------------------------------------------------------
 
   defp utf8(strings) do
-    %Array.Utf8{
+    Array.new(Type.utf8(),
       length: length(strings),
       null_count: 0,
       validity: nil,
       offsets: Buffer.pack_int32_offsets(Enum.map(strings, &byte_size/1)),
       values: IO.iodata_to_binary(strings)
-    }
+    )
   end
 end

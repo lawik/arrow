@@ -5,6 +5,202 @@
 
 # Changelog
 
+## v0.2.0
+
+A rework for small devices and for input that cannot be trusted: 136
+modules became 17, the runtime dependency is gone, streams and files can
+be read and written a message at a time, and the decoders validate what
+they return. Almost every call site needs a change; the sections below
+say which.
+
+### Breaking: the data model
+
+- The data model is plain maps described by typespecs; every struct is
+  gone. `Arrow.Schema`, `Arrow.Field`, `Arrow.RecordBatch`, the 21
+  `Arrow.Type.*` modules and the 36 `Arrow.Array.*` modules no longer
+  exist — the library ships 62 fewer modules, which is what matters on
+  the embedded targets it is meant for. Three modules hold the whole
+  model:
+  - `Arrow` — `t:Arrow.schema/0`, `t:Arrow.field/0`,
+    `t:Arrow.dictionary_encoding/0`, `t:Arrow.record_batch/0`, their
+    constructors `Arrow.schema/2`, `Arrow.field/3`,
+    `Arrow.dictionary_encoding/3`, `Arrow.record_batch/3`, and the
+    helpers that were `Arrow.Field.value_field/1` and
+    `Arrow.Field.find_by_dictionary_id/2`.
+  - `Arrow.Type` — a type is `%{name: atom, ...parameters}`:
+    `%Arrow.Type.Int{bit_width: 32, signed: true}` is now
+    `%{name: :int, bit_width: 32, signed: true}`, built by
+    `Arrow.Type.int32()`. `Arrow.Type.DictionaryEncoding` became
+    `t:Arrow.dictionary_encoding/0`.
+  - `Arrow.Array` — one parameterised shape carrying its logical type:
+    `%Arrow.Array.Int32{length: 3, null_count: 0, values: bin}` is now
+    `%{type: %{name: :int, bit_width: 32, signed: true}, length: 3,
+    null_count: 0, validity: nil, values: bin}`, built by
+    `Arrow.Array.new(Arrow.Type.int32(), length: 3, values: bin)`.
+    Parameters that were repeated on the array struct (`unit`,
+    `timezone`, `precision`, `scale`, `byte_width`, `list_size`,
+    `keys_sorted`) live only in `type`. `%Arrow.Array.Null{}` is
+    `Arrow.Array.null/1`; `%Arrow.Array.Dictionary{}` is
+    `%{dictionary_id: id, indices: array}` (`Arrow.Array.dictionary/2`).
+- The constructors raise `ArgumentError` on missing or invalid
+  parameters, replacing the structs' `@enforce_keys`.
+- `Arrow.Type`'s `primitive_array_mod` function is removed (there are no
+  array modules to resolve). `Arrow.Type.primitive_kind/1` additionally
+  covers `:date`, `:time`, `:timestamp`, `:duration` and year-month
+  `:interval`; `Arrow.Type.layout/1` is new.
+- `Arrow.Logical.arrays_equal?/4` compares the arrays' `type` where it
+  compared their struct names, so two arrays that differ only in a type
+  parameter (say, the unit of two timestamp arrays) are no longer
+  equal. `Arrow.Logical.equal?/2` tells a record batch from an array by
+  its `:schema` and `:columns` keys.
+- `Arrow.Array.length/1` and `Arrow.Array.null_count/1` accept a
+  dictionary-encoded column (they report on its indices).
+
+### Breaking: values
+
+- `:floating_point` slots holding NaN or an infinity are the atoms
+  `:nan`, `:infinity` and `:neg_infinity`, both when reading
+  (`to_list/2`, `Arrow.Buffer.unpack_primitive/3`) and when building.
+  Reading such a column used to raise `FunctionClauseError`.
+  `Arrow.Logical` compares them like any other term, so a NaN slot equals
+  a NaN slot.
+- `Arrow.Json.encode/3` raises `ArgumentError` for a float column with a
+  non-finite slot (the integration JSON format has no representation for
+  it), and `Arrow.Json.decode/1` reports anything but a number in a float
+  column as `:malformed`.
+- Jason is no longer a dependency. `Arrow.Json` uses the `JSON` module
+  built into Elixir 1.18; the library now has no runtime dependencies.
+  Code that relied on Jason arriving transitively needs its own
+  dependency.
+
+### Breaking: encoding
+
+- The encoders validate. `Arrow.Ipc.Stream.encode/3`,
+  `Arrow.Ipc.File.encode/3` and the frame builders run `Arrow.validate/2`
+  on every batch and dictionary and raise `ArgumentError` naming the
+  column for one that is inconsistent — a column shorter than the batch,
+  a buffer smaller than its length requires, an array whose type is not
+  its field's. 0.1.0 wrote such batches out as corrupt streams.
+- They also raise for a batch whose schema is not the one being written,
+  and for a dictionary id no field of the schema uses.
+- A buffer longer than its array needs is written at the size the array
+  needs.
+- Schema metadata is byte-for-byte different where a schema repeats a
+  string (identical strings are stored once); it decodes to the same
+  schema everywhere. Record batch bodies are unchanged.
+
+### Breaking: decoding
+
+- The decoders validate. Everything `Arrow.Ipc.Stream` and
+  `Arrow.Ipc.File` return has passed `Arrow.validate/2` at the `:basic`
+  level, or at `:full` with `validate: :full`. Input that 0.1.0 decoded
+  into arrays that crashed later — a node claiming more rows than its
+  buffers hold, offsets pointing outside the values — is now a
+  `:malformed` error from the decoder.
+- A stream that replaces a dictionary after record batches have used it
+  is an `:unsupported` error from `Arrow.Ipc.Stream.decode/2`, which
+  returns a single registry and used to resolve the earlier batches
+  against the later dictionary, silently. The incremental decoder reads
+  such streams correctly. A file with two different dictionaries for one
+  id is `:malformed`.
+- A batch or array that declares more than 2^31 − 1 rows is an
+  `:unsupported` error unless `max_rows:` says otherwise (see below).
+- A dictionary field without an index type reads as signed 32-bit
+  indices, as the format specifies; it used to crash.
+- Metadata nested more than 64 tables deep, or describing more tables
+  than its size can account for, is `:malformed` (see Security).
+- `decode/1` became `decode/2` (options), `decode!/1` became `decode!/2`.
+  The one-argument calls work as before.
+- The generated `Arrow.Ipc.Flatbuf.*` modules (60 of them, undocumented)
+  are replaced by a single internal codec module, and the
+  internal `Arrow.Ipc.Metadata.encode_schema/1`, `decode_schema/1`,
+  `encode_record_batch/1` and `decode_record_batch/3` are gone.
+
+### Security
+
+- **Metadata that describes more than it contains.** FlatBuffers offsets
+  may point at the same table any number of times. A schema in which
+  every field's `children` pointed twice at the same child, twenty
+  levels deep, was a 2.8 KB message describing two million fields, and
+  decoding it took 5–7 seconds and 630 MB before failing; thirty levels
+  would not have finished. The metadata codec is regenerated with
+  flatbuf 0.2.0, whose decoder charges every table and vector element it
+  visits against a budget derived from the size of the buffer and limits
+  nesting to 64. Such a message is now a `:malformed` error in about 0.2
+  milliseconds, at any depth, from `Arrow.Ipc.Stream.decode/2`, the
+  incremental decoder, `Arrow.Ipc.File.decode/2` and
+  `Arrow.Ipc.File.reader/2` (the footer's schema).
+- The decoders no longer rescue a list of exception types around the
+  metadata parser: the codec returns error tuples and the conversion
+  from its output is total, so the only thing a decoder can raise
+  internally is `Arrow.DecodeError`.
+- See "Decoding" above for the validation that keeps malformed batches
+  from reaching code that walks them.
+
+### Added
+
+- **Building and reading values** (`Arrow.Array`): `from_list/2` builds
+  an array of any supported type, nested ones included, from Elixir
+  values (`Date`, `Time`, `DateTime`, `NaiveDateTime` and `Decimal`-style
+  integers where the type calls for them); `dictionary_from_list/3`
+  dictionary-encodes; `to_list/2` converts back, `at/3` reads one slot,
+  `slice/3` takes a zero-copy range, `reduce/4` and `stream/2` walk a
+  column in constant memory, and `copy/1` detaches an array from the
+  binary it was decoded from, compacting slices.
+- **`Arrow.validate/2`**, with levels `:basic` (O(arrays)) and `:full`
+  (O(rows): offset monotonicity, null counts, dictionary index bounds).
+- **Incremental stream decoding**: `Arrow.Ipc.Stream.decoder/1`,
+  `feed/2`, `finish/1` decode a stream as its bytes arrive, in chunks of
+  any size, buffering only the message in progress. Record batch events
+  carry the dictionary registry in effect for that batch.
+- **iodata encoders**: `encode_to_iodata/3` on both formats, and frame
+  builders that return iodata referencing the caller's buffers. Encoding
+  no longer copies buffer contents; `encode/3` flattens once at the end.
+- **Random access to files**: `Arrow.Ipc.File.reader/2` (over a binary,
+  an IO device, or a function serving byte ranges), `open/2`, `close/1`,
+  `batch_count/1`, `batch_length/2`, `read_batch/2`,
+  `read_dictionaries/1` read the footer and then only the messages asked
+  for.
+- **Incremental file writing**: `Arrow.Ipc.File.writer/2`,
+  `write_dictionary/3`, `write_batch/2`, `finish/1`. A file cut short
+  before `finish/1` is readable as a stream.
+- **Decompression**: record batch and dictionary bodies compressed with
+  `LZ4_FRAME` (implemented in Elixir: linked and independent blocks,
+  checksums, content size, concatenated and skippable frames) or `ZSTD`
+  (OTP 28's `:zstd`; `:unsupported` on OTP 27) are decompressed on
+  reading. 0.1.0 rejected them. Writing does not compress.
+- **Decoder options**, on every decoder: `validate:` (`:basic` |
+  `:full`), `max_message_size:` (bytes buffered for one message, and
+  what a compressed body may expand to; default 64 MiB for the
+  incremental decoder), `max_rows:` (rows a batch or array may declare;
+  default 2^31 − 1) and `copy:` (copy every buffer out of the input).
+- `mix arrow.inspect` and `mix arrow.convert` work a message at a time
+  and no longer load their input.
+- `mix flatbuf.regen` and `mix flatbuf.check` regenerate, and check, the
+  metadata codec; CI fails when it drifts from the schemas.
+
+### Performance
+
+Measured on Elixir 1.20 / OTP 29, x86-64; before → after.
+
+- Footprint: 136 modules → 17; stripped BEAM size 234 KB → 130 KB;
+  loaded code 1,279 KB → 775 KB, plus Jason's 27 modules and 382 KB
+  that are no longer loaded at all.
+- `to_list/2` is linear. A `list<int32>` column of 80,000 rows: 24 s →
+  56 ms. A dictionary column of 80,000 rows over 80,000 entries: 7.6 s →
+  11 ms. A million `int64`: 492 ms → 72 ms.
+- Packing: a million validity flags 286 ms and 111 MB peak → 5 ms and
+  1 MB; a million `int64` 147 ms and 108 MB → 77 ms and 36 MB.
+- Encoding a record batch of 8 MB: peak memory 16 MB → 9 MB for
+  `encode/3`, 8 MB → none for the iodata frame.
+
+### Housekeeping
+
+- CI tests on Elixir 1.18 / OTP 27, 1.19 / OTP 28 and 1.20 / OTP 29.
+- Dependencies updated; the unused `:igniter` development dependency is
+  gone, and with it the `mint` / `req` chain `mix hex.audit` flagged.
+- `:logger` is no longer listed in `extra_applications`.
+
 ## v0.1.0
 
 Initial release.

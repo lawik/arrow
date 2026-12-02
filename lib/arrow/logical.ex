@@ -4,7 +4,7 @@
 #
 defmodule Arrow.Logical do
   @moduledoc """
-  Logical (null-aware) view of `Arrow.Array.*` columns.
+  Logical (null-aware) view of `Arrow.Array` columns.
 
   Two Arrow arrays are *logically equal* if, for each slot, both are
   null or both carry the same value. Byte-level differences that don't
@@ -13,188 +13,70 @@ defmodule Arrow.Logical do
   encodings of the same logical value — should not register as a
   difference.
 
-  This module produces a canonical Elixir representation of each array:
+  The canonical Elixir representation of an array is the list
+  `Arrow.Array.to_list/2` returns (`to_list/2` here is the same function):
 
-      to_list(%Arrow.Array.Int32{...})   #=> [1, nil, 3, nil, 5]
-      to_list(%Arrow.Array.Utf8{...})    #=> ["foo", nil, "bar"]
-      to_list(%Arrow.Array.List{...})    #=> [[1, 2], [], [3, nil, 5]]
-      to_list(%Arrow.Array.Struct{...})  #=> [[1, "a"], [2, nil], nil]
+      to_list(int32_array)   #=> [1, nil, 3, nil, 5]
+      to_list(utf8_array)    #=> ["foo", nil, "bar"]
+      to_list(list_array)    #=> [[1, 2], [], [3, nil, 5]]
+      to_list(struct_array)  #=> [[1, "a"], [2, nil], nil]
 
-  Equality is then plain `to_list(a) == to_list(b)`. `equal?/2`,
-  `arrays_equal?/2`, and `batches_equal?/2` are shortcuts.
+  Equality is then `to_list(a) == to_list(b)` between arrays of the same
+  type. `equal?/2`, `arrays_equal?/2`, and `batches_equal?/2` are
+  shortcuts.
 
   Caveats:
 
-  - Field names are not preserved for `Struct` slots — children are
+  - Field names are not preserved for `:struct` slots — children are
     represented positionally so two equivalent arrays compare equal
     without needing the schema. Use `to_list/1` plus the schema if you
     want field-named output.
-  - `Float32`/`Float64` `NaN` slots do not compare equal to themselves,
-    because `nil == nil` but `NaN != NaN` per IEEE-754. Callers
-    comparing float data with NaNs should custom-compare.
-  - `Decimal128` values are returned as their *unscaled* integer.
+  - `:floating_point` slots holding NaN or an infinity are the atoms
+    `:nan`, `:infinity` and `:neg_infinity`, since BEAM floats cannot
+    hold those values. They compare like any other term: a NaN slot *is*
+    equal to a NaN slot (`:nan == :nan`), unlike IEEE-754 comparison, and
+    all NaN bit patterns (sign, payload, quiet or signalling) are the one
+    `:nan`. So two float columns with NaNs in the same slots are
+    logically equal. `0.0` and `-0.0` also compare equal, as floats do
+    under `==`.
+  - `:decimal` values are returned as their *unscaled* integer.
     Scale/precision are properties of the type, not the value.
   """
 
-  alias Arrow.{Array, Buffer}
+  alias Arrow.Array
 
   @typedoc "Dictionary registry: id → dictionary values array."
   @type dictionaries :: %{optional(non_neg_integer()) => Array.t()}
 
   @doc """
-  Converts an `Arrow.Array.*` into a list of native Elixir values, with
-  `nil` for null slots. Pass a `dictionaries` registry to resolve
-  `Arrow.Array.Dictionary` columns to their dictionary values.
+  Converts an array into a list of native Elixir values, with `nil` for
+  null slots. Pass a `dictionaries` registry to resolve dictionary-encoded
+  columns to their dictionary values.
+
+  This is `Arrow.Array.to_list/2`; see there for the value of each type.
   """
   @spec to_list(Array.t(), dictionaries()) :: [term()]
-  def to_list(array, dictionaries \\ %{})
+  defdelegate to_list(array, dictionaries \\ %{}), to: Array
 
-  def to_list(%Array.Null{length: n}, _dicts), do: List.duplicate(nil, n)
+  @doc """
+  True iff two arrays are logically equal, given their dictionary
+  registries: they have the same type and the same `to_list/2` values.
 
-  def to_list(%Array.Bool{} = a, _dicts) do
-    bools =
-      a.values
-      |> Buffer.unpack_bool_values(a.length)
-      |> Enum.map(&(&1 == 1))
+  "The same type" covers the whole array tree. An array's `type` does not
+  include the types of its children (those are on the schema's fields), so
+  the child arrays of `:list`, `:large_list`, `:fixed_size_list`, `:map`
+  and `:struct` arrays are compared type by type, recursively: a list of
+  `int32` is not equal to a list of `int64` holding the same numbers.
 
-    apply_validity(a, bools)
-  end
-
-  def to_list(%Array.Int8{} = a, _dicts), do: primitive_to_list(a, :int8)
-  def to_list(%Array.Int16{} = a, _dicts), do: primitive_to_list(a, :int16)
-  def to_list(%Array.Int32{} = a, _dicts), do: primitive_to_list(a, :int32)
-  def to_list(%Array.Int64{} = a, _dicts), do: primitive_to_list(a, :int64)
-  def to_list(%Array.UInt8{} = a, _dicts), do: primitive_to_list(a, :uint8)
-  def to_list(%Array.UInt16{} = a, _dicts), do: primitive_to_list(a, :uint16)
-  def to_list(%Array.UInt32{} = a, _dicts), do: primitive_to_list(a, :uint32)
-  def to_list(%Array.UInt64{} = a, _dicts), do: primitive_to_list(a, :uint64)
-  def to_list(%Array.Float32{} = a, _dicts), do: primitive_to_list(a, :float32)
-  def to_list(%Array.Float64{} = a, _dicts), do: primitive_to_list(a, :float64)
-  def to_list(%Array.Date32{} = a, _dicts), do: primitive_to_list(a, :int32)
-  def to_list(%Array.Date64{} = a, _dicts), do: primitive_to_list(a, :int64)
-  def to_list(%Array.Timestamp{} = a, _dicts), do: primitive_to_list(a, :int64)
-  def to_list(%Array.Time32{} = a, _dicts), do: primitive_to_list(a, :int32)
-  def to_list(%Array.Time64{} = a, _dicts), do: primitive_to_list(a, :int64)
-  def to_list(%Array.Duration{} = a, _dicts), do: primitive_to_list(a, :int64)
-
-  def to_list(%Array.IntervalYearMonth{} = a, _dicts) do
-    apply_validity(a, Buffer.unpack_primitive(a.values, :int32, a.length))
-  end
-
-  def to_list(%Array.IntervalDayTime{} = a, _dicts) do
-    apply_validity(a, unpack_day_time(a.values, a.length))
-  end
-
-  def to_list(%Array.IntervalMonthDayNano{} = a, _dicts) do
-    apply_validity(a, unpack_month_day_nano(a.values, a.length))
-  end
-
-  def to_list(%Array.Decimal32{} = a, _dicts), do: apply_validity(a, decimal_values(a, 32))
-  def to_list(%Array.Decimal64{} = a, _dicts), do: apply_validity(a, decimal_values(a, 64))
-  def to_list(%Array.Decimal128{} = a, _dicts), do: apply_validity(a, decimal_values(a, 128))
-  def to_list(%Array.Decimal256{} = a, _dicts), do: apply_validity(a, decimal_values(a, 256))
-
-  def to_list(%Array.FixedSizeBinary{byte_width: w} = a, _dicts) do
-    chunks = for <<slot::binary-size(^w) <- a.values>>, do: slot
-    apply_validity(a, chunks)
-  end
-
-  def to_list(%Array.Utf8{} = a, _dicts) do
-    apply_validity(a, Buffer.slice_variable(a.offsets, a.values, a.length))
-  end
-
-  def to_list(%Array.Binary{} = a, _dicts) do
-    apply_validity(a, Buffer.slice_variable(a.offsets, a.values, a.length))
-  end
-
-  def to_list(%Array.List{} = a, dicts) do
-    offsets = Buffer.unpack_int32_offsets(a.offsets, a.length)
-    child = to_list(a.values, dicts)
-
-    slices =
-      offsets
-      |> Enum.chunk_every(2, 1, :discard)
-      |> Enum.map(fn [from, to] -> Enum.slice(child, from, to - from) end)
-
-    apply_validity(a, slices)
-  end
-
-  def to_list(%Array.LargeUtf8{} = a, _dicts) do
-    apply_validity(a, Buffer.slice_variable_large(a.offsets, a.values, a.length))
-  end
-
-  def to_list(%Array.LargeBinary{} = a, _dicts) do
-    apply_validity(a, Buffer.slice_variable_large(a.offsets, a.values, a.length))
-  end
-
-  def to_list(%Array.LargeList{} = a, dicts) do
-    offsets = Buffer.unpack_int64_offsets(a.offsets, a.length)
-    child = to_list(a.values, dicts)
-
-    slices =
-      offsets
-      |> Enum.chunk_every(2, 1, :discard)
-      |> Enum.map(fn [from, to] -> Enum.slice(child, from, to - from) end)
-
-    apply_validity(a, slices)
-  end
-
-  def to_list(%Array.FixedSizeList{list_size: sz} = a, dicts) do
-    child = to_list(a.values, dicts)
-
-    slices =
-      for i <- 0..(a.length - 1)//1, do: Enum.slice(child, i * sz, sz)
-
-    apply_validity(a, slices)
-  end
-
-  def to_list(%Array.Struct{children: children} = a, dicts) do
-    rows = transpose(Enum.map(children, &to_list(&1, dicts)), a.length)
-    apply_validity(a, rows)
-  end
-
-  def to_list(%Array.Map{values: %Array.Struct{children: [keys, values]}} = a, dicts) do
-    offsets = Buffer.unpack_int32_offsets(a.offsets, a.length)
-    key_list = to_list(keys, dicts)
-    val_list = to_list(values, dicts)
-
-    entries =
-      offsets
-      |> Enum.chunk_every(2, 1, :discard)
-      |> Enum.map(fn [from, to] ->
-        Enum.zip(Enum.slice(key_list, from, to - from), Enum.slice(val_list, from, to - from))
-      end)
-
-    apply_validity(a, entries)
-  end
-
-  def to_list(%Array.Dictionary{dictionary_id: id, indices: indices}, dicts) do
-    dict_array =
-      Map.get(dicts, id) ||
-        raise(ArgumentError, "no dictionary registered for id #{id}")
-
-    dict_values = to_list(dict_array, dicts)
-    dict_length = length(dict_values)
-    index_list = to_list(indices, dicts)
-
-    Enum.map(index_list, fn
-      nil ->
-        nil
-
-      i when i < 0 or i >= dict_length ->
-        raise ArgumentError,
-              "dictionary index #{i} out of bounds for dictionary id #{id} " <>
-                "of length #{dict_length}"
-
-      i ->
-        Enum.at(dict_values, i)
-    end)
-  end
-
-  @doc "True iff two arrays are logically equal, given their dictionary registries."
+  Two dictionary-encoded columns are compared by the type of their
+  dictionaries' values and by their resolved values; the index type, the
+  dictionary id and the order of the dictionary entries are encoding
+  details and do not matter. A dictionary-encoded column is never equal to
+  a plain one.
+  """
   @spec arrays_equal?(Array.t(), Array.t(), dictionaries(), dictionaries()) :: boolean()
   def arrays_equal?(a, b, dicts_a \\ %{}, dicts_b \\ %{}) do
-    a.__struct__ == b.__struct__ and to_list(a, dicts_a) == to_list(b, dicts_b)
+    same_types?(a, b, dicts_a, dicts_b) and to_list(a, dicts_a) == to_list(b, dicts_b)
   end
 
   @doc """
@@ -203,18 +85,18 @@ defmodule Arrow.Logical do
   Schemas are compared via `schemas_equivalent?/2`, which treats
   dictionary IDs as opaque labels — producers may assign different IDs
   to semantically-identical dictionaries. The optional registries are
-  used to resolve `Arrow.Array.Dictionary` columns to their values
-  during comparison.
+  used to resolve dictionary-encoded columns to their values during
+  comparison.
   """
   @spec batches_equal?(
-          Arrow.RecordBatch.t(),
-          Arrow.RecordBatch.t(),
+          Arrow.record_batch(),
+          Arrow.record_batch(),
           dictionaries(),
           dictionaries()
         ) :: boolean()
   def batches_equal?(
-        %Arrow.RecordBatch{} = a,
-        %Arrow.RecordBatch{} = b,
+        %{schema: _, columns: _} = a,
+        %{schema: _, columns: _} = b,
         dicts_a \\ %{},
         dicts_b \\ %{}
       ) do
@@ -235,14 +117,14 @@ defmodule Arrow.Logical do
   """
   @spec payloads_equivalent?(
           %{
-            schema: Arrow.Schema.t(),
+            schema: Arrow.schema(),
             dictionaries: dictionaries(),
-            batches: [Arrow.RecordBatch.t()]
+            batches: [Arrow.record_batch()]
           },
           %{
-            schema: Arrow.Schema.t(),
+            schema: Arrow.schema(),
             dictionaries: dictionaries(),
-            batches: [Arrow.RecordBatch.t()]
+            batches: [Arrow.record_batch()]
           }
         ) :: boolean()
   def payloads_equivalent?(
@@ -261,7 +143,7 @@ defmodule Arrow.Logical do
 
   Identical to `==` except that:
 
-  - `Arrow.Field.dictionary.id` is treated as an opaque label: two
+  - A field's `dictionary.id` is treated as an opaque label: two
     fields where one has `dictionary.id = 0` and the other has
     `dictionary.id = 7` are still equivalent provided the rest of
     their dictionary annotation (index_type, is_ordered) and
@@ -272,8 +154,8 @@ defmodule Arrow.Logical do
 
   Use `==` instead if you need strict structural equality.
   """
-  @spec schemas_equivalent?(Arrow.Schema.t(), Arrow.Schema.t()) :: boolean()
-  def schemas_equivalent?(%Arrow.Schema{} = a, %Arrow.Schema{} = b) do
+  @spec schemas_equivalent?(Arrow.schema(), Arrow.schema()) :: boolean()
+  def schemas_equivalent?(%{fields: _, metadata: _} = a, %{fields: _, metadata: _} = b) do
     fields_equivalent?(a.fields, b.fields) and a.metadata == b.metadata
   end
 
@@ -293,12 +175,12 @@ defmodule Arrow.Logical do
   compares resolved values only.
   """
   @spec dictionaries_equivalent_via_schemas?(
-          Arrow.Schema.t(),
+          Arrow.schema(),
           dictionaries(),
-          Arrow.Schema.t(),
+          Arrow.schema(),
           dictionaries()
         ) :: boolean()
-  def dictionaries_equivalent_via_schemas?(%Arrow.Schema{} = sa, da, %Arrow.Schema{} = sb, db) do
+  def dictionaries_equivalent_via_schemas?(%{fields: _} = sa, da, %{fields: _} = sb, db) do
     sa.fields
     |> Enum.zip(sb.fields)
     |> Enum.flat_map(fn {a, b} -> field_dict_id_pairs(a, b) end)
@@ -308,15 +190,18 @@ defmodule Arrow.Logical do
   end
 
   @doc """
-  Registry-less logical equality. `Arrow.RecordBatch` inputs dispatch
-  to `batches_equal?/2`; any other pair of array structs dispatches to
+  Registry-less logical equality. A pair of record batches (maps with
+  `:schema` and `:columns`) dispatches to `batches_equal?/2`; any other
+  pair of maps is taken to be arrays and dispatches to
   `arrays_equal?/2`. Neither path takes dictionary registries, so
-  inputs containing `Arrow.Array.Dictionary` columns raise — use
+  inputs containing dictionary-encoded columns raise — use
   `arrays_equal?/4` or `batches_equal?/4` with registries instead.
   """
   @spec equal?(term(), term()) :: boolean()
-  def equal?(%Arrow.RecordBatch{} = a, %Arrow.RecordBatch{} = b), do: batches_equal?(a, b)
-  def equal?(a, b) when is_struct(a) and is_struct(b), do: arrays_equal?(a, b)
+  def equal?(%{schema: _, columns: _} = a, %{schema: _, columns: _} = b),
+    do: batches_equal?(a, b)
+
+  def equal?(a, b) when is_map(a) and is_map(b), do: arrays_equal?(a, b)
 
   ## ---------------------------------------------------------------------
   ## Schema walking helpers
@@ -332,7 +217,7 @@ defmodule Arrow.Logical do
 
   defp field_equivalent?(a, b, ignore_name? \\ false)
 
-  defp field_equivalent?(%Arrow.Field{} = a, %Arrow.Field{} = b, ignore_name?) do
+  defp field_equivalent?(a, b, ignore_name?) do
     (ignore_name? or a.name == b.name) and
       a.type == b.type and
       a.nullable == b.nullable and
@@ -348,21 +233,17 @@ defmodule Arrow.Logical do
   # those two levels name-insensitively; everything beneath the key and
   # value fields is compared in full again.
   defp children_equivalent?(
-         %Arrow.Field{type: %Arrow.Type.Map{}, children: [entries_a]},
-         %Arrow.Field{type: %Arrow.Type.Map{}, children: [entries_b]}
+         %{type: %{name: :map}, children: [entries_a]},
+         %{type: %{name: :map}, children: [entries_b]}
        ) do
     field_equivalent_below_map?(entries_a, entries_b)
   end
 
-  defp children_equivalent?(%Arrow.Field{type: %Arrow.Type.Map{}}, %Arrow.Field{
-         type: %Arrow.Type.Map{}
-       }),
-       do: false
+  defp children_equivalent?(%{type: %{name: :map}}, %{type: %{name: :map}}), do: false
 
-  defp children_equivalent?(%Arrow.Field{} = a, %Arrow.Field{} = b),
-    do: fields_equivalent?(a.children, b.children)
+  defp children_equivalent?(a, b), do: fields_equivalent?(a.children, b.children)
 
-  defp field_equivalent_below_map?(%Arrow.Field{} = a, %Arrow.Field{} = b) do
+  defp field_equivalent_below_map?(a, b) do
     a.type == b.type and
       a.nullable == b.nullable and
       a.metadata == b.metadata and
@@ -375,10 +256,7 @@ defmodule Arrow.Logical do
 
   defp dictionary_encoding_equivalent?(nil, nil), do: true
 
-  defp dictionary_encoding_equivalent?(
-         %Arrow.Type.DictionaryEncoding{} = a,
-         %Arrow.Type.DictionaryEncoding{} = b
-       ) do
+  defp dictionary_encoding_equivalent?(%{index_type: _} = a, %{index_type: _} = b) do
     a.index_type == b.index_type and a.is_ordered == b.is_ordered
   end
 
@@ -386,16 +264,13 @@ defmodule Arrow.Logical do
 
   # Returns a flat list of {id_in_a, id_in_b} for every dict-encoded
   # field pair across the parallel field trees.
-  defp field_dict_id_pairs(%Arrow.Field{dictionary: nil} = a, %Arrow.Field{dictionary: nil} = b) do
+  defp field_dict_id_pairs(%{dictionary: nil} = a, %{dictionary: nil} = b) do
     a.children
     |> Enum.zip(b.children)
     |> Enum.flat_map(fn {x, y} -> field_dict_id_pairs(x, y) end)
   end
 
-  defp field_dict_id_pairs(
-         %Arrow.Field{dictionary: %{id: ida}} = a,
-         %Arrow.Field{dictionary: %{id: idb}} = b
-       ) do
+  defp field_dict_id_pairs(%{dictionary: %{id: ida}} = a, %{dictionary: %{id: idb}} = b) do
     [
       {ida, idb}
       | a.children
@@ -410,85 +285,32 @@ defmodule Arrow.Logical do
   ## Internals
   ## ---------------------------------------------------------------------
 
-  defp primitive_to_list(a, kind) do
-    apply_validity(a, Buffer.unpack_primitive(a.values, kind, a.length))
+  # What `arrays_equal?/4` requires to agree before comparing values: the
+  # logical type at every level of the array tree. For dictionary-encoded
+  # columns that is the type of the dictionary values; a dictionary missing
+  # from its registry is left for `to_list/2` to report.
+  defp same_types?(%{dictionary_id: id_a}, %{dictionary_id: id_b}, dicts_a, dicts_b) do
+    case {dicts_a, dicts_b} do
+      {%{^id_a => a}, %{^id_b => b}} -> same_types?(a, b, dicts_a, dicts_b)
+      _ -> true
+    end
   end
 
-  defp apply_validity(%{length: 0}, _values), do: []
+  defp same_types?(%{type: type} = a, %{type: type} = b, dicts_a, dicts_b) do
+    case {a, b} do
+      {%{values: %{} = child_a}, %{values: %{} = child_b}} ->
+        same_types?(child_a, child_b, dicts_a, dicts_b)
 
-  defp apply_validity(%{validity: nil}, values), do: values
+      {%{children: children_a}, %{children: children_b}} ->
+        length(children_a) == length(children_b) and
+          children_a
+          |> Enum.zip(children_b)
+          |> Enum.all?(fn {x, y} -> same_types?(x, y, dicts_a, dicts_b) end)
 
-  defp apply_validity(a, values) do
-    flags = Buffer.unpack_validity(a.validity, a.length)
-
-    Enum.zip_with(flags, values, fn
-      1, v -> v
-      0, _ -> nil
-    end)
+      _ ->
+        true
+    end
   end
 
-  defp decimal_values(a, bw), do: unpack_decimal(a.values, a.length, bw)
-
-  defp unpack_decimal(_binary, 0, _bw), do: []
-
-  defp unpack_decimal(binary, length, bw) when length > 0 do
-    do_unpack_decimal(binary, length, bw, [])
-  end
-
-  defp do_unpack_decimal(_binary, 0, _bw, acc), do: Enum.reverse(acc)
-
-  defp do_unpack_decimal(<<v::little-signed-32, rest::binary>>, n, 32, acc),
-    do: do_unpack_decimal(rest, n - 1, 32, [v | acc])
-
-  defp do_unpack_decimal(<<v::little-signed-64, rest::binary>>, n, 64, acc),
-    do: do_unpack_decimal(rest, n - 1, 64, [v | acc])
-
-  defp do_unpack_decimal(<<v::little-signed-128, rest::binary>>, n, 128, acc),
-    do: do_unpack_decimal(rest, n - 1, 128, [v | acc])
-
-  defp do_unpack_decimal(<<v::little-signed-256, rest::binary>>, n, 256, acc),
-    do: do_unpack_decimal(rest, n - 1, 256, [v | acc])
-
-  defp unpack_day_time(_binary, 0), do: []
-
-  defp unpack_day_time(binary, length) when length > 0 do
-    do_unpack_day_time(binary, length, [])
-  end
-
-  defp do_unpack_day_time(_binary, 0, acc), do: Enum.reverse(acc)
-
-  defp do_unpack_day_time(
-         <<d::little-signed-32, m::little-signed-32, rest::binary>>,
-         n,
-         acc
-       ),
-       do: do_unpack_day_time(rest, n - 1, [%{days: d, milliseconds: m} | acc])
-
-  defp unpack_month_day_nano(_binary, 0), do: []
-
-  defp unpack_month_day_nano(binary, length) when length > 0 do
-    do_unpack_month_day_nano(binary, length, [])
-  end
-
-  defp do_unpack_month_day_nano(_binary, 0, acc), do: Enum.reverse(acc)
-
-  defp do_unpack_month_day_nano(
-         <<m::little-signed-32, d::little-signed-32, n::little-signed-64, rest::binary>>,
-         count,
-         acc
-       ),
-       do:
-         do_unpack_month_day_nano(rest, count - 1, [
-           %{months: m, days: d, nanoseconds: n} | acc
-         ])
-
-  # Turn a list of N per-child columns (each of length M) into a list of M
-  # per-row tuples-as-lists. Used by the Struct walker.
-  defp transpose([], length), do: List.duplicate([], length)
-
-  defp transpose(child_lists, _length) do
-    child_lists
-    |> Enum.zip()
-    |> Enum.map(&Tuple.to_list/1)
-  end
+  defp same_types?(_a, _b, _dicts_a, _dicts_b), do: false
 end

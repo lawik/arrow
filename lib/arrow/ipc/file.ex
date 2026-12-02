@@ -15,6 +15,7 @@ defmodule Arrow.Ipc.File do
 
       "ARROW1\\0\\0"          (8 bytes magic prefix)
       <schema message>        (stream-format framing)
+      <dictionary messages>
       <batch 0 message>
       <batch 1 message>
       ...
@@ -24,7 +25,7 @@ defmodule Arrow.Ipc.File do
       "ARROW1"                (6 bytes magic suffix)
 
   Each `Block` in the Footer is `{offset, metaDataLength, bodyLength}`,
-  pointing at one record batch message within the file:
+  pointing at one record batch or dictionary message within the file:
 
   - `offset` — absolute byte offset where the message's continuation
     marker starts.
@@ -33,261 +34,607 @@ defmodule Arrow.Ipc.File do
     value *includes* the 8-byte prefix.
   - `bodyLength` — the raw body byte count after the metadata.
 
+  ## Whole files
+
+  `encode/3` and `decode/2` work on a complete file held in memory.
+  `encode_to_iodata/3` returns the same bytes as iodata that references
+  the batches' own buffers, for `File.write/2`; `encode/3` flattens it,
+  which is exactly one copy of the output.
+
+  ## Random access
+
+  A *reader* reads the footer and then only the messages asked for. It
+  works over a file on disk without loading it, over a binary, or over
+  anything that can serve byte ranges:
+
+      {:ok, reader} = Arrow.Ipc.File.open("log.arrow")
+      reader.schema
+      Arrow.Ipc.File.batch_count(reader)
+      {:ok, dictionaries} = Arrow.Ipc.File.read_dictionaries(reader)
+      {:ok, batch} = Arrow.Ipc.File.read_batch(reader, 3)
+      :ok = Arrow.Ipc.File.close(reader)
+
+  `open/2` opens the file itself (and `close/1` closes it). `reader/2`
+  takes the source from the caller:
+
+  - a binary holding the file;
+  - an IO device opened by `:file.open/2` or `File.open/2` in `:binary`
+    mode, read with `:file.pread/3`;
+  - `{read, size}`, where `size` is the size of the file in bytes and
+    `read` is a function `(offset, length -> {:ok, binary} | :eof |
+    {:error, reason})` that returns `length` bytes at `offset`.
+
+  Opening reads the two magics and the footer. `read_batch/2` reads one
+  message — its metadata and body in a single read of exactly the size
+  the footer records — and nothing else.
+
+  Over a binary source nothing is copied: the batch's buffers are
+  sub-binaries of the source, and keep the whole file binary alive for as
+  long as any of them is referenced. Pass `copy: true` (or use
+  `Arrow.Array.copy/1`) when a batch outlives the binary. Over a file on
+  disk each batch references only the bytes of its own message.
+
+  ## Writing incrementally
+
+  A *writer* produces the file piece by piece, so that batches can be
+  appended to a file as they come into being without any of them being
+  kept:
+
+      {head, writer} = Arrow.Ipc.File.writer(schema, dictionaries)
+      {bytes, writer} = Arrow.Ipc.File.write_batch(writer, batch)
+      ...
+      tail = Arrow.Ipc.File.finish(writer)
+
+  Each call returns iodata to append to the output, in order, and the new
+  writer; the writer itself holds no data, only the schema and one
+  footer entry (three integers) per message written. Dictionaries can be
+  given up front or written with `write_dictionary/3`, as long as every
+  dictionary of the schema is written before the first batch.
+
+  A file whose writer never reached `finish/1` (power was lost, say) has
+  no footer and cannot be opened as a file. Its contents are not lost:
+  everything after the 8-byte magic is a valid IPC stream, which
+  `Arrow.Ipc.Stream`'s incremental decoder reads up to the last complete
+  batch.
+
   ## Notes
 
-  - Dictionaries are written as DictionaryBatch messages between the
-    Schema and the record batches, with Block descriptors recorded in
-    the Footer's `dictionaries` list; decode reads them back through
-    those Blocks (delta dictionaries are rejected).
+  - Dictionaries are written as DictionaryBatch messages before the
+    record batches, with Block descriptors recorded in the Footer's
+    `dictionaries` list; they are read back through those Blocks. The
+    file format has no dictionary replacement: a second, different
+    dictionary for an id is rejected on both sides. Delta dictionaries
+    are rejected as unsupported.
   - The Schema appears once in the inline stream prefix and again in
-    the Footer. Decode uses *only* the Footer's copy — the inline
+    the Footer. Reading uses *only* the Footer's copy — the inline
     stream prefix is never parsed — and does not cross-check the two.
+  - Messages in the legacy (pre-0.15) framing without a continuation
+    marker are rejected, unlike in `Arrow.Ipc.Stream`.
+  - Compressed bodies (`LZ4_FRAME`, `ZSTD`) are decompressed on reading,
+    as in `Arrow.Ipc.Stream`; nothing is compressed on writing.
 
   ## Errors
 
-  `decode/1` returns `{:ok, payload}` or `{:error, %Arrow.DecodeError{}}`
-  with kind `:unsupported` (the input uses a feature this library
-  deliberately rejects) or `:malformed` (the input is corrupt, truncated,
-  or internally inconsistent). `decode!/1` raises the same error.
+  The readers return `{:error, %Arrow.DecodeError{}}` with kind
+  `:unsupported` (the input uses a feature this library does not read, or
+  exceeds a limit of the reader) or `:malformed` (the input is corrupt,
+  truncated, or internally inconsistent), and `{:error, {:io, reason}}`
+  when the source cannot be read. Everything they return has passed
+  `Arrow.validate/2`. `decode!/2` raises the `Arrow.DecodeError`.
+
+  The encoders and the writer raise `ArgumentError` for a batch or
+  dictionary that does not pass `Arrow.validate/2`.
   """
 
-  alias Arrow.Ipc.{Body, Flatbuf, Metadata, Stream}
-  alias Arrow.Ipc.Flatbuf.Wire
+  alias Arrow.Ipc.{Body, Metadata, Stream}
 
   @magic "ARROW1\0\0"
   @magic_suffix "ARROW1"
-  @version :V5
   @continuation 0xFFFFFFFF
+  # The magic suffix and the footer length before it.
+  @trailer_size 10
+
+  @typedoc "Dictionary registry: dictionary id → values array."
+  @type dictionaries :: %{optional(non_neg_integer()) => Arrow.Array.t()}
 
   @typedoc "Everything a decoded file carries: schema, dictionary registry, batches."
   @type payload :: %{
-          schema: Arrow.Schema.t(),
-          dictionaries: %{optional(non_neg_integer()) => Arrow.Array.t()},
-          batches: [Arrow.RecordBatch.t()]
+          schema: Arrow.schema(),
+          dictionaries: dictionaries(),
+          batches: [Arrow.record_batch()]
         }
 
+  @typedoc """
+  Serves byte ranges of a file: returns the `length` bytes at `offset`.
+  """
+  @type read_fun ::
+          (offset :: non_neg_integer(), length :: non_neg_integer() ->
+             {:ok, binary()} | :eof | {:error, term()})
+
+  @typedoc "What a reader reads from, see the module documentation."
+  @type source :: binary() | :file.io_device() | {read_fun(), size :: non_neg_integer()}
+
+  @typedoc """
+  A random-access reader. `:schema` is the file's schema; the other keys
+  are private.
+  """
+  @type reader :: %{:schema => Arrow.schema(), optional(atom()) => term()}
+
+  @typedoc "The state of an incremental writer. Its keys are private."
+  @type writer :: %{optional(atom()) => term()}
+
+  @typedoc "What reading can fail with."
+  @type read_error :: Arrow.DecodeError.t() | {:io, term()}
+
   ## ---------------------------------------------------------------------
-  ## Encode
+  ## Whole files
   ## ---------------------------------------------------------------------
 
   @doc """
-  Encodes a schema, an optional dictionaries registry, and zero or more
-  record batches into a complete Arrow IPC file as a binary.
+  Encodes a schema, zero or more record batches and the dictionaries
+  registry into a complete Arrow IPC file, as iodata that references the
+  buffers of `batches` and `dictionaries` directly.
+
+  Raises `ArgumentError` under the conditions of
+  `Arrow.Ipc.Stream.encode_to_iodata/3`.
   """
-  @spec encode(
-          Arrow.Schema.t(),
-          [Arrow.RecordBatch.t()],
-          %{optional(non_neg_integer()) => Arrow.Array.t()}
-        ) :: binary()
-  def encode(%Arrow.Schema{} = schema, batches, dictionaries \\ %{})
+  @spec encode_to_iodata(Arrow.schema(), [Arrow.record_batch()], dictionaries()) :: iodata()
+  def encode_to_iodata(%{fields: _, metadata: _} = schema, batches, dictionaries \\ %{})
       when is_list(batches) and is_map(dictionaries) do
     Stream.validate_dictionaries!(schema, dictionaries)
-    {schema_frame, _schema_meta_len} = Stream.schema_message_frame(schema)
-    schema_frame_bin = IO.iodata_to_binary(schema_frame)
-
-    offset_after_magic = byte_size(@magic)
-    offset_after_schema = offset_after_magic + byte_size(schema_frame_bin)
-
-    # Dictionary messages first, then record batches.
-    {dict_chunks_rev, dict_blocks_rev, offset_after_dicts} =
-      dictionaries
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.reduce({[], [], offset_after_schema}, fn {id, array}, {chunks, blocks, off} ->
-        {iodata, meta_len, body_len} = Stream.dictionary_batch_message_frame(id, array)
-        chunk_bin = IO.iodata_to_binary(iodata)
-        block = %{offset: off, metaDataLength: meta_len, bodyLength: body_len}
-        next_off = off + byte_size(chunk_bin)
-        {[chunk_bin | chunks], [block | blocks], next_off}
-      end)
-
-    {batch_chunks_rev, batch_blocks_rev, _final_off} =
-      Enum.reduce(batches, {[], [], offset_after_dicts}, fn batch, {chunks, blocks, off} ->
-        {iodata, meta_len, body_len} = Stream.record_batch_message_frame(batch)
-        chunk_bin = IO.iodata_to_binary(iodata)
-        block = %{offset: off, metaDataLength: meta_len, bodyLength: body_len}
-        next_off = off + byte_size(chunk_bin)
-        {[chunk_bin | chunks], [block | blocks], next_off}
-      end)
-
-    dict_chunks = Enum.reverse(dict_chunks_rev)
-    dict_blocks = Enum.reverse(dict_blocks_rev)
-    batch_chunks = Enum.reverse(batch_chunks_rev)
-    batch_blocks = Enum.reverse(batch_blocks_rev)
-
-    footer_bin = build_footer(schema, dict_blocks, batch_blocks)
-
-    IO.iodata_to_binary([
-      @magic,
-      schema_frame_bin,
-      dict_chunks,
-      batch_chunks,
-      Stream.eos(),
-      footer_bin,
-      <<byte_size(footer_bin)::little-signed-32>>,
-      @magic_suffix
-    ])
+    {head, writer} = writer(schema, dictionaries)
+    {frames, writer} = Enum.map_reduce(batches, writer, &write_batch(&2, &1))
+    [head, frames, finish(writer)]
   end
 
-  defp build_footer(%Arrow.Schema{} = schema, dict_blocks, batch_blocks) do
-    builder = Wire.new_builder()
-
-    {builder, addr} =
-      Flatbuf.Footer.build(builder, %{
-        version: @version,
-        schema: Metadata.schema_to_fb_map(schema),
-        dictionaries: dict_blocks,
-        recordBatches: batch_blocks
-      })
-
-    builder
-    |> Wire.finish(addr)
-    |> Wire.to_binary()
-  end
-
-  ## ---------------------------------------------------------------------
-  ## Decode
-  ## ---------------------------------------------------------------------
+  @doc """
+  Like `encode_to_iodata/3`, flattened into a binary. This is the only
+  copy of the data the encoder makes.
+  """
+  @spec encode(Arrow.schema(), [Arrow.record_batch()], dictionaries()) :: binary()
+  def encode(schema, batches, dictionaries \\ %{}),
+    do: IO.iodata_to_binary(encode_to_iodata(schema, batches, dictionaries))
 
   @doc """
   Parses an Arrow IPC file binary into `{:ok, %{schema:, dictionaries:,
   batches:}}` or `{:error, %Arrow.DecodeError{}}`.
-  """
-  @spec decode(binary()) :: {:ok, payload()} | {:error, Arrow.DecodeError.t()}
-  def decode(binary) when is_binary(binary) do
-    {:ok, do_decode(binary)}
-  rescue
-    e in Arrow.DecodeError ->
-      {:error, e}
 
-    e in [MatchError, FunctionClauseError, ArgumentError] ->
-      {:error,
-       %Arrow.DecodeError{
-         kind: :malformed,
-         message: "malformed or truncated input: " <> Exception.message(e)
-       }}
+  The buffers of the decoded arrays are sub-binaries of `binary` unless
+  `:copy` is set: as long as any of them is referenced, all of `binary`
+  stays in memory. To read only some batches, or a file that is not in
+  memory, use a reader.
+
+  Takes the options of `reader/2`.
+  """
+  @spec decode(binary(), [Stream.decode_option()]) ::
+          {:ok, payload()} | {:error, Arrow.DecodeError.t()}
+  def decode(binary, opts \\ []) when is_binary(binary) do
+    with {:ok, reader} <- reader(binary, opts),
+         {:ok, dictionaries} <- read_dictionaries(reader),
+         {:ok, batches} <- read_batches(reader, dictionaries) do
+      {:ok, %{schema: reader.schema, dictionaries: dictionaries, batches: batches}}
+    end
   end
 
   @doc """
-  Like `decode/1`, but returns the payload directly and raises
+  Like `decode/2`, but returns the payload directly and raises
   `Arrow.DecodeError` on failure.
   """
-  @spec decode!(binary()) :: payload()
-  def decode!(binary) when is_binary(binary) do
-    case decode(binary) do
+  @spec decode!(binary(), [Stream.decode_option()]) :: payload()
+  def decode!(binary, opts \\ []) when is_binary(binary) do
+    case decode(binary, opts) do
       {:ok, payload} -> payload
       {:error, %Arrow.DecodeError{} = e} -> raise e
     end
   end
 
-  defp do_decode(binary) do
-    size = byte_size(binary)
+  ## ---------------------------------------------------------------------
+  ## Random access
+  ## ---------------------------------------------------------------------
 
-    if size < byte_size(@magic) + byte_size(@magic_suffix) + 4 do
-      raise Arrow.DecodeError,
-        kind: :malformed,
-        message: "buffer too small to be an Arrow IPC file (#{size} bytes)"
-    end
+  @doc """
+  Opens the Arrow IPC file at `path` for random access and reads its
+  footer. Takes the options of `reader/2`. Close the reader with
+  `close/1`.
+  """
+  @spec open(Path.t(), [Stream.decode_option()]) :: {:ok, reader()} | {:error, read_error()}
+  def open(path, opts \\ []) do
+    case :file.open(path, [:read, :raw, :binary]) do
+      {:ok, device} ->
+        case reader(device, opts) do
+          {:ok, reader} ->
+            {:ok, Map.put(reader, :device, device)}
 
-    <<@magic, _rest::binary>> = binary
-
-    suffix_start = size - byte_size(@magic_suffix)
-    <<_::binary-size(^suffix_start), @magic_suffix>> = binary
-
-    footer_length_offset = size - byte_size(@magic_suffix) - 4
-
-    <<_::binary-size(^footer_length_offset), footer_length::little-signed-32, _rest::binary>> =
-      binary
-
-    footer_offset = footer_length_offset - footer_length
-
-    <<_::binary-size(^footer_offset), footer_bin::binary-size(^footer_length), _rest::binary>> =
-      binary
-
-    fb_footer = Flatbuf.Footer.decode_at(footer_bin, Wire.root_table_pos(footer_bin))
-    schema = Metadata.schema_from_fb_struct(fb_footer.schema)
-
-    dictionaries =
-      fb_footer.dictionaries
-      |> Enum.reject(&is_nil/1)
-      |> Enum.reduce(%{}, fn block, acc ->
-        {id, array} = decode_dictionary_block(binary, block, schema)
-        Map.put(acc, id, array)
-      end)
-
-    batches =
-      fb_footer.recordBatches
-      |> Enum.reject(&is_nil/1)
-      |> Enum.map(fn block -> decode_batch_block(binary, block, schema) end)
-
-    %{schema: schema, dictionaries: dictionaries, batches: batches}
-  end
-
-  defp decode_batch_block(binary, block, schema) do
-    {fb_message, body} = read_block(binary, block)
-
-    case fb_message.header do
-      {:RecordBatch, fb_rb} ->
-        %{length: length, nodes: nodes, buffers: buffers} =
-          Metadata.record_batch_descriptors(fb_rb)
-
-        Body.decode(schema, length, nodes, buffers, body)
-
-      other ->
-        raise Arrow.DecodeError,
-          kind: :malformed,
-          message: "file Block points at non-RecordBatch message: #{inspect(other)}"
-    end
-  end
-
-  defp decode_dictionary_block(binary, block, schema) do
-    {fb_message, body} = read_block(binary, block)
-
-    case fb_message.header do
-      {:DictionaryBatch, fb_db} ->
-        if fb_db.isDelta do
-          raise Arrow.DecodeError,
-            kind: :unsupported,
-            message: "delta DictionaryBatch is not yet supported"
+          {:error, _} = error ->
+            :file.close(device)
+            error
         end
 
-        field =
-          Arrow.Field.find_by_dictionary_id(schema, fb_db.id) ||
-            raise(Arrow.DecodeError,
-              kind: :malformed,
-              message: "DictionaryBatch references unknown id #{fb_db.id}"
-            )
-
-        %{nodes: nodes, buffers: buffers} = Metadata.record_batch_descriptors(fb_db.data)
-        array = Body.decode_array_buffers(Arrow.Field.value_field(field), nodes, buffers, body)
-        {fb_db.id, array}
-
-      other ->
-        raise Arrow.DecodeError,
-          kind: :malformed,
-          message: "dictionary Block points at non-DictionaryBatch: #{inspect(other)}"
+      {:error, reason} ->
+        {:error, {:io, reason}}
     end
   end
 
-  defp read_block(binary, block) do
-    off = block.offset
-    meta_len_with_prefix = block.metaDataLength
-    body_len = block.bodyLength
-    meta_bytes_len = meta_len_with_prefix - 8
+  @doc """
+  Closes the file of a reader returned by `open/2`. Does nothing to a
+  reader built by `reader/2`, whose source belongs to the caller.
+  """
+  @spec close(reader()) :: :ok
+  def close(%{device: device}) do
+    _ = :file.close(device)
+    :ok
+  end
 
-    <<_::binary-size(^off), marker::little-32, _meta_len::little-signed-32,
-      metadata::binary-size(^meta_bytes_len), body::binary-size(^body_len), _rest::binary>> =
-      binary
+  def close(%{schema: _}), do: :ok
 
-    if marker != @continuation do
-      raise Arrow.DecodeError,
-        kind: :malformed,
-        message:
-          "Block at offset #{off} does not start with the 0xFFFFFFFF continuation " <>
+  @doc """
+  Builds a random-access reader over `source` (see the module
+  documentation) and reads the file's footer through it.
+
+  Options:
+
+  - `:validate` — the `Arrow.validate/2` level every batch and dictionary
+    read through this reader is checked at: `:basic` (default) or `:full`
+    (which reads the dictionaries for every batch that has dictionary
+    columns, to check the indices).
+  - `:max_rows` — the largest number of rows a record batch, a dictionary
+    or any array nested in them may declare, or `:infinity`; see
+    `Arrow.Ipc.Stream.decoder/1`. Default: 2^31 - 1.
+  - `:max_message_size` — the largest message (metadata and body, as
+    stored and once decompressed) the reader will read, in bytes, or
+    `:infinity` (default: no message can be larger than the file, but a
+    compressed body can expand to many times its size).
+  - `:copy` — `true` copies every decoded buffer (`Arrow.Array.copy/1`).
+    It makes no difference over a file on disk, where every read is a
+    binary of its own already; over a binary source it keeps a batch from
+    holding on to the whole file. Default: `false`.
+  """
+  @spec reader(source(), [Stream.decode_option()]) :: {:ok, reader()} | {:error, read_error()}
+  def reader(source, opts \\ []) do
+    opts = Body.decode_options!(opts)
+
+    with {:ok, read, size} <- source(source) do
+      guard(fn -> read_footer(%{read: read, size: size, opts: opts}) end)
+    end
+  end
+
+  @doc """
+  The number of record batches in the file.
+  """
+  @spec batch_count(reader()) :: non_neg_integer()
+  def batch_count(%{batch_count: count}), do: count
+
+  @doc """
+  The number of rows of record batch `index` (zero-based), reading only
+  the batch's metadata and not its body.
+  """
+  @spec batch_length(reader(), non_neg_integer()) ::
+          {:ok, non_neg_integer()} | {:error, read_error()}
+  def batch_length(%{batches: blocks} = reader, index) when is_integer(index) and index >= 0 do
+    guard(fn ->
+      block = fetch_block!(blocks, index)
+
+      case read_block(reader, %{block | bodyLength: 0}) do
+        {%{header: {:RecordBatch, %{length: length}}}, _body}
+        when is_integer(length) and length >= 0 ->
+          {:ok, length}
+
+        _other ->
+          malformed!("file Block #{index} does not point at a valid RecordBatch message")
+      end
+    end)
+  end
+
+  @doc """
+  Reads and decodes record batch `index` (zero-based), and only that
+  batch. Dictionary columns hold indices; resolve them with the registry
+  from `read_dictionaries/1`.
+  """
+  @spec read_batch(reader(), non_neg_integer()) ::
+          {:ok, Arrow.record_batch()} | {:error, read_error()}
+  def read_batch(%{batches: blocks} = reader, index) when is_integer(index) and index >= 0 do
+    guard(fn -> {:ok, read_batch!(reader, fetch_block!(blocks, index), nil)} end)
+  end
+
+  @doc """
+  Reads and decodes every dictionary of the file into a registry
+  (`%{id => values_array}`).
+  """
+  @spec read_dictionaries(reader()) :: {:ok, dictionaries()} | {:error, read_error()}
+  def read_dictionaries(%{dictionaries: _} = reader) do
+    guard(fn -> {:ok, read_all_dictionaries(reader)} end)
+  end
+
+  ## ---------------------------------------------------------------------
+  ## Writing incrementally
+  ## ---------------------------------------------------------------------
+
+  @doc """
+  Starts an Arrow IPC file. Returns the first bytes of the file — the
+  magic, the schema and the given `dictionaries` — and a writer for the
+  rest.
+
+  Raises `ArgumentError` when a dictionary does not pass
+  `Arrow.validate/2` or no field of the schema uses its id.
+  """
+  @spec writer(Arrow.schema(), dictionaries()) :: {iodata(), writer()}
+  def writer(%{fields: _, metadata: _} = schema, dictionaries \\ %{})
+      when is_map(dictionaries) do
+    {schema_frame, schema_size} = Stream.schema_message_frame(schema)
+
+    writer = %{
+      schema: schema,
+      offset: byte_size(@magic) + schema_size,
+      dictionaries: [],
+      batches: [],
+      missing: Stream.dictionary_ids(schema),
+      written: %{}
+    }
+
+    {frames, writer} =
+      dictionaries
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map_reduce(writer, fn {id, values}, writer ->
+        write_dictionary(writer, id, values)
+      end)
+
+    {[@magic, schema_frame, frames], writer}
+  end
+
+  @doc """
+  Appends dictionary `id` to the file. Returns the bytes to write and the
+  new writer.
+
+  Raises `ArgumentError` when the values do not pass `Arrow.validate/2`
+  against the field that uses the dictionary, when no field does, or when
+  the dictionary has been written already (the file format has no
+  dictionary replacement).
+  """
+  @spec write_dictionary(writer(), non_neg_integer(), Arrow.Array.t()) :: {iodata(), writer()}
+  def write_dictionary(%{schema: schema, written: written} = writer, id, values) do
+    if is_map_key(written, id) do
+      raise ArgumentError,
+            "dictionary #{id} has already been written; the Arrow file format does not " <>
+              "allow replacing a dictionary"
+    end
+
+    {frame, meta_len, body_len} = Stream.dictionary_batch_message_frame(id, values, schema)
+    block = %{offset: writer.offset, metaDataLength: meta_len, bodyLength: body_len}
+
+    {frame,
+     %{
+       writer
+       | offset: writer.offset + meta_len + body_len,
+         dictionaries: [block | writer.dictionaries],
+         missing: List.delete(writer.missing, id),
+         written: Map.put(written, id, true)
+     }}
+  end
+
+  @doc """
+  Appends a record batch to the file. Returns the bytes to write and the
+  new writer.
+
+  Raises `ArgumentError` when the batch has another schema than the
+  file, when it does not pass `Arrow.validate/1`, or when a dictionary of
+  the schema has not been written yet.
+  """
+  @spec write_batch(writer(), Arrow.record_batch()) :: {iodata(), writer()}
+  def write_batch(%{schema: schema, missing: missing} = writer, batch) do
+    if missing != [] do
+      raise ArgumentError,
+            "dictionary-encoded field references id #{hd(missing)}, but that dictionary " <>
+              "has not been written"
+    end
+
+    Stream.check_batch_schema!(batch, schema)
+    {frame, meta_len, body_len} = Stream.record_batch_message_frame(batch)
+    block = %{offset: writer.offset, metaDataLength: meta_len, bodyLength: body_len}
+
+    {frame,
+     %{writer | offset: writer.offset + meta_len + body_len, batches: [block | writer.batches]}}
+  end
+
+  @doc """
+  Ends the file. Returns its last bytes: the end-of-stream marker, the
+  footer and the closing magic.
+  """
+  @spec finish(writer()) :: iodata()
+  def finish(%{schema: schema, dictionaries: dictionaries, batches: batches}) do
+    footer = Metadata.encode_footer(schema, Enum.reverse(dictionaries), Enum.reverse(batches))
+    [Stream.eos(), footer, <<byte_size(footer)::little-signed-32>>, @magic_suffix]
+  end
+
+  ## ---------------------------------------------------------------------
+  ## Read internals
+  ## ---------------------------------------------------------------------
+
+  # Everything below signals failure by raising Arrow.DecodeError or
+  # throwing {:io, reason}; the public functions turn that into a result.
+  defp guard(fun) do
+    fun.()
+  rescue
+    error in Arrow.DecodeError -> {:error, error}
+  catch
+    {:io, _reason} = error -> {:error, error}
+  end
+
+  defp source(binary) when is_binary(binary) do
+    {:ok, fn offset, length -> {:ok, binary_part(binary, offset, length)} end, byte_size(binary)}
+  end
+
+  defp source({read, size}) when is_function(read, 2) and is_integer(size) and size >= 0,
+    do: {:ok, read, size}
+
+  defp source(device) when is_pid(device) or elem(device, 0) == :file_descriptor do
+    case :file.position(device, :eof) do
+      {:ok, size} -> {:ok, &:file.pread(device, &1, &2), size}
+      {:error, reason} -> {:error, {:io, reason}}
+    end
+  end
+
+  defp source(other) do
+    raise ArgumentError,
+          "expected a binary, an IO device or a {read_fun, size} tuple, got #{inspect(other, limit: 5)}"
+  end
+
+  # Reads exactly `length` bytes at `offset`, which the caller has checked
+  # to lie within the file.
+  defp pread!(_reader, _offset, 0), do: <<>>
+
+  defp pread!(%{read: read}, offset, length) do
+    case read.(offset, length) do
+      {:ok, bytes} when byte_size(bytes) == length -> bytes
+      {:ok, bytes} when is_binary(bytes) -> short_read!(offset, length)
+      :eof -> short_read!(offset, length)
+      {:error, reason} -> throw({:io, reason})
+      other -> throw({:io, {:unexpected_read_result, other}})
+    end
+  end
+
+  @spec short_read!(non_neg_integer(), non_neg_integer()) :: no_return()
+  defp short_read!(offset, length),
+    do: malformed!("the file ended while reading #{length} bytes at offset #{offset}")
+
+  defp read_footer(%{size: size} = reader) do
+    if size < byte_size(@magic) + @trailer_size do
+      malformed!("too small to be an Arrow IPC file (#{size} bytes)")
+    end
+
+    if pread!(reader, 0, byte_size(@magic)) != @magic do
+      malformed!("not an Arrow IPC file: it does not start with the ARROW1 magic")
+    end
+
+    footer_end = size - @trailer_size
+
+    footer_length =
+      case pread!(reader, footer_end, @trailer_size) do
+        <<footer_length::little-signed-32, @magic_suffix>> -> footer_length
+        _ -> malformed!("not a complete Arrow IPC file: it does not end with the ARROW1 magic")
+      end
+
+    if footer_length <= 0 or footer_length > footer_end - byte_size(@magic) do
+      malformed!("footer length #{footer_length} does not fit the #{size}-byte file")
+    end
+
+    footer_start = footer_end - footer_length
+    footer = pread!(reader, footer_start, footer_length)
+
+    %{schema: schema, dictionaries: dictionaries, batches: batches} =
+      Metadata.decode_footer(footer)
+
+    {:ok,
+     Map.merge(reader, %{
+       schema: schema,
+       data_end: footer_start,
+       dictionaries: dictionaries,
+       batches: batches,
+       batch_count: length(batches)
+     })}
+  end
+
+  defp fetch_block!(blocks, index) do
+    case Enum.fetch(blocks, index) do
+      {:ok, block} ->
+        block
+
+      :error ->
+        malformed!("record batch #{index} is out of range: the file has #{length(blocks)}")
+    end
+  end
+
+  # Reads the message a footer Block points at: its parsed metadata and
+  # its body, in one read. The Block is untrusted; it is checked to lie
+  # between the leading magic and the footer before anything is read, so
+  # a read is never larger than the file.
+  defp read_block(reader, %{offset: offset, metaDataLength: meta_len, bodyLength: body_len}) do
+    if not block_within?(offset, meta_len, body_len, reader.data_end) do
+      malformed!(
+        "file Block (offset #{inspect(offset)}, metadata length #{inspect(meta_len)}, body " <>
+          "length #{inspect(body_len)}) does not lie within the file's data"
+      )
+    end
+
+    case reader.opts[:max_message_size] do
+      max when is_integer(max) and meta_len + body_len > max ->
+        unsupported!(
+          "message of #{meta_len + body_len} bytes exceeds the reader's :max_message_size " <>
+            "of #{max} bytes"
+        )
+
+      _ ->
+        :ok
+    end
+
+    metadata_size = meta_len - 8
+
+    case pread!(reader, offset, meta_len + body_len) do
+      <<@continuation::little-32, _len::little-signed-32, metadata::binary-size(^metadata_size),
+        body::binary>> ->
+        {Metadata.decode_message(metadata), body}
+
+      _ ->
+        malformed!(
+          "Block at offset #{offset} does not start with the 0xFFFFFFFF continuation " <>
             "marker; unsupported: legacy (pre-0.15 / V4) file framing, or the Block " <>
             "offset is corrupt"
+        )
     end
-
-    fb_message = Flatbuf.Message.decode_at(metadata, Wire.root_table_pos(metadata))
-    {fb_message, body}
   end
+
+  defp block_within?(offset, meta_len, body_len, data_end)
+       when is_integer(offset) and is_integer(meta_len) and is_integer(body_len) do
+    offset >= byte_size(@magic) and meta_len >= 8 and body_len >= 0 and
+      offset + meta_len + body_len <= data_end
+  end
+
+  defp block_within?(_offset, _meta_len, _body_len, _data_end), do: false
+
+  defp read_dictionary(reader, block, dictionaries) do
+    {message, body} = read_block(reader, block)
+
+    {id, values} =
+      Stream.read_dictionary_batch(message, body, reader.schema, reader.opts)
+
+    case dictionaries do
+      %{^id => previous} when previous != values ->
+        malformed!(
+          "the file has more than one dictionary for id #{id}; the Arrow file format " <>
+            "does not allow replacing a dictionary"
+        )
+
+      _ ->
+        Map.put(dictionaries, id, values)
+    end
+  end
+
+  defp read_batches(%{batches: blocks} = reader, dictionaries) do
+    guard(fn -> {:ok, Enum.map(blocks, &read_batch!(reader, &1, dictionaries))} end)
+  end
+
+  defp read_batch!(reader, block, dictionaries) do
+    {message, body} = read_block(reader, block)
+    opts = body_opts(reader, dictionaries)
+    Stream.read_record_batch(message, body, reader.schema, opts)
+  end
+
+  # The :full level checks dictionary indices, which needs the registry;
+  # read it when the caller has not.
+  defp body_opts(%{opts: opts, dictionaries: blocks} = reader, dictionaries) do
+    case {opts[:validate], dictionaries} do
+      {:basic, _} -> opts
+      {:full, nil} when blocks == [] -> opts
+      {:full, nil} -> [dictionaries: read_all_dictionaries(reader)] ++ opts
+      {:full, dictionaries} -> [dictionaries: dictionaries] ++ opts
+    end
+  end
+
+  defp read_all_dictionaries(%{dictionaries: blocks} = reader),
+    do: Enum.reduce(blocks, %{}, &read_dictionary(reader, &1, &2))
+
+  @spec malformed!(String.t()) :: no_return()
+  defp malformed!(message), do: raise(Arrow.DecodeError, kind: :malformed, message: message)
+
+  @spec unsupported!(String.t()) :: no_return()
+  defp unsupported!(message), do: raise(Arrow.DecodeError, kind: :unsupported, message: message)
 end

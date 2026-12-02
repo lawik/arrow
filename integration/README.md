@@ -53,12 +53,15 @@ GOLD=$PWD/priv/arrow-testing/data/arrow-ipc-stream/integration
 ARROW_ELIXIR_PATH=$PWD /tmp/pyarrow-venv/bin/archery integration --run-ipc --with-elixir=1 \
   --gold-dirs=$GOLD/0.17.1 \
   --gold-dirs=$GOLD/1.0.0-littleendian \
+  --gold-dirs=$GOLD/2.0.0-compression \
   --gold-dirs=$GOLD/4.0.0-shareddict \
   --gold-dirs=$GOLD/cpp-21.0.0
 ```
 
 `ARROW_ELIXIR_PATH` must point at this repo's root. Expect
-`0 failures, 10 skips` over 88 cases.
+`0 failures, 10 skips` over 92 cases. The `2.0.0-compression` gold files
+include ZSTD bodies, which need OTP 28 or later; on OTP 27 leave that
+directory out (88 cases).
 
 ## What is skipped, and why
 
@@ -74,4 +77,3 @@ Gold directories not passed at all:
 - `0.14.1` — legacy pre-0.15 framing (no continuation marker;
   rejected on decode)
 - `1.0.0-bigendian` — big-endian buffers unsupported
-- `2.0.0-compression` — LZ4/ZSTD body compression unsupported

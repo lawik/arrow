@@ -71,6 +71,10 @@ defmodule Arrow.Ipc.StreamFixturesTest do
              {:ok, from_json} <- safe_decode(:json, json_bin) do
           assert Arrow.Logical.payloads_equivalent?(from_stream, from_json),
                  "payloads diverged between .stream and .json.gz for #{unquote(name)}"
+
+          # The incremental decoder, fed the same bytes in small chunks,
+          # sees exactly the same stream.
+          assert incremental(stream_bin) == from_stream
         else
           {:skip, msg} ->
             IO.puts(:stderr, "  ⚠ skipped #{unquote(name)}: #{msg}")
@@ -78,8 +82,32 @@ defmodule Arrow.Ipc.StreamFixturesTest do
       end
     end
 
-    defp safe_decode(:stream, bin), do: classify(:stream, Arrow.Ipc.Stream.decode(bin))
+    # Foreign data must pass the strictest validation level.
+    defp safe_decode(:stream, bin),
+      do: classify(:stream, Arrow.Ipc.Stream.decode(bin, validate: :full))
+
     defp safe_decode(:json, bin), do: classify(:json, Arrow.Json.decode(bin))
+
+    defp incremental(bin) do
+      chunks = for <<chunk::binary-size(4096) <- bin>>, do: chunk
+      tail = binary_part(bin, length(chunks) * 4096, rem(byte_size(bin), 4096))
+
+      {decoder, events} =
+        Enum.reduce(chunks ++ [tail], {Arrow.Ipc.Stream.decoder(validate: :full), []}, fn chunk,
+                                                                                          {decoder,
+                                                                                           events} ->
+          {:ok, new, decoder} = Arrow.Ipc.Stream.feed(decoder, chunk)
+          {decoder, events ++ new}
+        end)
+
+      assert :ok = Arrow.Ipc.Stream.finish(decoder)
+
+      %{
+        schema: decoder.schema,
+        dictionaries: decoder.dictionaries,
+        batches: for({:record_batch, batch, _} <- events, do: batch)
+      }
+    end
 
     defp classify(source, result) do
       case result do

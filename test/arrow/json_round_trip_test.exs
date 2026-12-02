@@ -5,7 +5,7 @@
 defmodule Arrow.JsonRoundTripTest do
   use ExUnit.Case, async: true
 
-  alias Arrow.{Json, RecordBatch, Schema}
+  alias Arrow.Json
 
   defp round_trip(json) do
     {:ok, %{schema: schema, batches: batches}} = Json.decode(json)
@@ -26,9 +26,9 @@ defmodule Arrow.JsonRoundTripTest do
       "batches" => [%{"count" => 4, "columns" => [%{"name" => "n", "count" => 4}]}]
     }
 
-    {%Schema{fields: [field]}, [%RecordBatch{columns: [col]}]} = round_trip(json)
-    assert field.type == %Arrow.Type.Null{}
-    assert %Arrow.Array.Null{length: 4} = col
+    {%{fields: [field]}, [%{columns: [col]}]} = round_trip(json)
+    assert field.type == Arrow.Type.null()
+    assert %{type: %{name: :null}, length: 4} = col
   end
 
   test "Bool column with nulls" do
@@ -53,7 +53,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [col]}]} = round_trip(json)
+    {_schema, [%{columns: [col]}]} = round_trip(json)
     assert col.null_count == 1
     assert Arrow.Buffer.unpack_bool_values(col.values, 4) == [1, 0, 0, 1]
   end
@@ -85,7 +85,9 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Int32{} = col]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :int, bit_width: 32, signed: true}} = col]}]} =
+      round_trip(json)
+
     assert col.null_count == 1
 
     assert Arrow.Buffer.unpack_primitive(col.values, :int32, 5) ==
@@ -119,7 +121,8 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Int64{}]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :int, bit_width: 64, signed: true}}]}]} =
+      round_trip(json)
   end
 
   test "UInt64 column" do
@@ -149,7 +152,8 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.UInt64{} = col]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :int, bit_width: 64, signed: false}} = col]}]} =
+      round_trip(json)
 
     assert Arrow.Buffer.unpack_primitive(col.values, :uint64, 2) ==
              [0, 18_446_744_073_709_551_615]
@@ -182,7 +186,8 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Float64{}]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :floating_point, precision: :double}}]}]} =
+      round_trip(json)
   end
 
   test "Utf8 column" do
@@ -212,7 +217,7 @@ defmodule Arrow.JsonRoundTripTest do
     # only verifies the writer round-trips its own state. Pass through encode
     # and decode again to confirm symmetry.
     {:ok, %{batches: [batch1]}} = Json.decode(json)
-    encoded = Json.encode(%Arrow.Schema{fields: batch1.schema.fields}, [batch1])
+    encoded = Json.encode(Arrow.schema(batch1.schema.fields), [batch1])
     {:ok, redecoded} = Json.decode(IO.iodata_to_binary(encoded))
     assert redecoded.batches == [batch1]
   end
@@ -245,7 +250,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Binary{} = col]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :binary}} = col]}]} = round_trip(json)
 
     assert Arrow.Buffer.slice_variable(col.offsets, col.values, 3) ==
              [<<0xDE, 0xAD>>, <<0xBE, 0xEF, 0xCA>>, <<>>]
@@ -273,7 +278,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Date32{}]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :date, unit: :day}}]}]} = round_trip(json)
   end
 
   test "Timestamp[us, UTC] column" do
@@ -307,9 +312,9 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Timestamp{} = col]}]} = round_trip(json)
-    assert col.unit == :microsecond
-    assert col.timezone == "UTC"
+    {_schema, [%{columns: [%{type: %{name: :timestamp}} = col]}]} = round_trip(json)
+    assert col.type.unit == :microsecond
+    assert col.type.timezone == "UTC"
   end
 
   test "List<Int32> column" do
@@ -354,7 +359,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.List{}]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :list}}]}]} = round_trip(json)
   end
 
   test "Struct<Int32, Utf8> column" do
@@ -406,7 +411,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Struct{children: [_a, _b]}]}]} =
+    {_schema, [%{columns: [%{type: %{name: :struct}, children: [_a, _b]}]}]} =
       round_trip(json)
   end
 
@@ -432,7 +437,8 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Time32{unit: :second}]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :time, bit_width: 32, unit: :second}}]}]} =
+      round_trip(json)
   end
 
   test "Time64[ns] column" do
@@ -462,7 +468,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Time64{unit: :nanosecond}]}]} =
+    {_schema, [%{columns: [%{type: %{name: :time, bit_width: 64, unit: :nanosecond}}]}]} =
       round_trip(json)
   end
 
@@ -493,7 +499,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Duration{unit: :microsecond}]}]} =
+    {_schema, [%{columns: [%{type: %{name: :duration, unit: :microsecond}}]}]} =
       round_trip(json)
   end
 
@@ -524,8 +530,8 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.FixedSizeBinary{} = col]}]} = round_trip(json)
-    assert col.byte_width == 3
+    {_schema, [%{columns: [%{type: %{name: :fixed_size_binary}} = col]}]} = round_trip(json)
+    assert col.type.byte_width == 3
     assert byte_size(col.values) == 6
   end
 
@@ -570,12 +576,11 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.FixedSizeList{} = col]}]} = round_trip(json)
-    assert col.list_size == 2
+    {_schema, [%{columns: [%{type: %{name: :fixed_size_list}} = col]}]} = round_trip(json)
+    assert col.type.list_size == 2
   end
 
   for bw <- [32, 64, 128, 256] do
-    array_mod = Module.concat(Arrow.Array, :"Decimal#{bw}")
     max_val = Bitwise.bsl(1, bw - 1) - 1
 
     test "Decimal#{bw} column" do
@@ -610,10 +615,8 @@ defmodule Arrow.JsonRoundTripTest do
         ]
       }
 
-      {_schema, [%RecordBatch{columns: [col]}]} = round_trip(json)
-      assert col.__struct__ == unquote(array_mod)
-      assert col.precision == 5
-      assert col.scale == 2
+      {_schema, [%{columns: [col]}]} = round_trip(json)
+      assert col.type == Arrow.Type.decimal(unquote(bw), 5, 2)
       assert byte_size(col.values) == 3 * div(unquote(bw), 8)
     end
   end
@@ -646,7 +649,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.LargeUtf8{} = col]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :large_utf8}} = col]}]} = round_trip(json)
     # int64 offsets: 4 entries * 8 bytes
     assert byte_size(col.offsets) == 32
   end
@@ -679,7 +682,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.LargeBinary{}]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :large_binary}}]}]} = round_trip(json)
   end
 
   test "LargeList<Int32>" do
@@ -724,7 +727,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.LargeList{}]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :large_list}}]}]} = round_trip(json)
   end
 
   test "Interval YEAR_MONTH" do
@@ -754,7 +757,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.IntervalYearMonth{} = col]}]} =
+    {_schema, [%{columns: [%{type: %{name: :interval, unit: :year_month}} = col]}]} =
       round_trip(json)
 
     assert col.null_count == 1
@@ -790,7 +793,9 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.IntervalDayTime{} = col]}]} = round_trip(json)
+    {_schema, [%{columns: [%{type: %{name: :interval, unit: :day_time}} = col]}]} =
+      round_trip(json)
+
     assert byte_size(col.values) == 16
   end
 
@@ -824,7 +829,7 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.IntervalMonthDayNano{} = col]}]} =
+    {_schema, [%{columns: [%{type: %{name: :interval, unit: :month_day_nano}} = col]}]} =
       round_trip(json)
 
     assert byte_size(col.values) == 32
@@ -862,9 +867,9 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Decimal128{} = col]}]} = round_trip(json)
-    assert col.precision == 5
-    assert col.scale == 2
+    {_schema, [%{columns: [%{type: %{name: :decimal, bit_width: 128}} = col]}]} = round_trip(json)
+    assert col.type.precision == 5
+    assert col.type.scale == 2
     assert byte_size(col.values) == 3 * 16
   end
 
@@ -937,8 +942,8 @@ defmodule Arrow.JsonRoundTripTest do
       ]
     }
 
-    {_schema, [%RecordBatch{columns: [%Arrow.Array.Map{} = col]}]} = round_trip(json)
-    refute col.keys_sorted
+    {_schema, [%{columns: [%{type: %{name: :map}} = col]}]} = round_trip(json)
+    refute col.type.keys_sorted
   end
 
   test "Dictionary<Utf8> column with top-level registry" do
@@ -992,12 +997,12 @@ defmodule Arrow.JsonRoundTripTest do
 
     {:ok, original} = Json.decode(json)
     assert map_size(original.dictionaries) == 1
-    assert %Arrow.Array.Utf8{} = Map.fetch!(original.dictionaries, 0)
+    assert %{type: %{name: :utf8}} = Map.fetch!(original.dictionaries, 0)
 
-    [%RecordBatch{columns: [%Arrow.Array.Dictionary{dictionary_id: 0, indices: indices}]}] =
+    [%{columns: [%{dictionary_id: 0, indices: indices}]}] =
       original.batches
 
-    assert %Arrow.Array.Int32{} = indices
+    assert %{type: %{name: :int, bit_width: 32, signed: true}} = indices
     assert indices.null_count == 1
 
     encoded = Json.encode(original.schema, original.batches, original.dictionaries)
@@ -1033,5 +1038,265 @@ defmodule Arrow.JsonRoundTripTest do
     {schema, _batches} = round_trip(json)
     assert schema.metadata == %{"version" => "1"}
     assert hd(schema.fields).metadata == %{"doc" => "row count"}
+  end
+
+  describe "non-finite floats" do
+    defp float_payload(values) do
+      schema = Arrow.schema([Arrow.field("f", Arrow.Type.float64())])
+      column = Arrow.Array.from_list(Arrow.Type.float64(), values)
+      {schema, [Arrow.record_batch(schema, [column])]}
+    end
+
+    test "a valid NaN or infinity slot has no representation: ArgumentError naming it" do
+      for value <- [:nan, :infinity, :neg_infinity] do
+        {schema, batches} = float_payload([1.0, nil, value])
+
+        assert_raise ArgumentError,
+                     ~r/column "f" slot 2: #{inspect(value)} has no representation/,
+                     fn -> Json.encode(schema, batches) end
+      end
+    end
+
+    test "non-finite bits behind a null are just the placeholder" do
+      {schema, [batch]} = float_payload([1.5, nil, 2.5])
+      [column] = batch.columns
+      <<head::binary-size(8), _::binary-size(8), tail::binary>> = column.values
+
+      nan_behind_null = %{
+        column
+        | values: <<head::binary, 0x7FF8000000000000::little-64, tail::binary>>
+      }
+
+      json =
+        schema |> Json.encode([%{batch | columns: [nan_behind_null]}]) |> IO.iodata_to_binary()
+
+      assert %{"batches" => [%{"columns" => [%{"DATA" => [1.5, +0.0, 2.5]}]}]} =
+               JSON.decode!(json)
+
+      {:ok, %{batches: [%{columns: [decoded]}]}} = Json.decode(json)
+      assert Arrow.Array.to_list(decoded) == [1.5, nil, 2.5]
+    end
+
+    test "decode rejects anything but a number in float DATA as malformed" do
+      doc = fn data ->
+        %{
+          "schema" => %{
+            "fields" => [
+              %{
+                "name" => "f",
+                "type" => %{"name" => "floatingpoint", "precision" => "DOUBLE"},
+                "nullable" => true,
+                "children" => []
+              }
+            ]
+          },
+          "batches" => [
+            %{
+              "count" => 1,
+              "columns" => [%{"name" => "f", "count" => 1, "VALIDITY" => [1], "DATA" => data}]
+            }
+          ]
+        }
+      end
+
+      for bad <- ["NaN", "Infinity", "-Infinity", "inf", nil, true] do
+        assert {:error, %Arrow.DecodeError{kind: :malformed, message: message}} =
+                 Json.decode(doc.([bad]))
+
+        assert message =~ "floating point DATA must be JSON numbers"
+      end
+
+      # Bare NaN / Infinity tokens are not JSON at all.
+      for token <- ["NaN", "Infinity", "-Infinity"] do
+        text = doc.([0.5]) |> JSON.encode!() |> String.replace("0.5", token)
+
+        assert {:error, %Arrow.DecodeError{kind: :malformed, message: "invalid JSON: " <> _}} =
+                 Json.decode(text)
+      end
+
+      # Integers and numeric strings are still accepted as floats.
+      assert {:ok, %{batches: [%{columns: [column]}]}} = Json.decode(doc.([3]))
+      assert Arrow.Array.to_list(column) == [3.0]
+      assert {:ok, %{batches: [%{columns: [column]}]}} = Json.decode(doc.(["1.25"]))
+      assert Arrow.Array.to_list(column) == [1.25]
+    end
+  end
+
+  describe "built-in JSON codec" do
+    test "encode/3 returns iodata that is valid JSON, with no JSON library loaded by the library" do
+      schema = Arrow.schema([Arrow.field("i", Arrow.Type.int32())])
+      batch = Arrow.record_batch(schema, [Arrow.Array.from_list(Arrow.Type.int32(), [1, nil])])
+
+      encoded = Json.encode(schema, [batch])
+      assert is_list(encoded) or is_binary(encoded)
+
+      assert JSON.decode!(IO.iodata_to_binary(encoded)) == %{
+               "schema" => %{
+                 "fields" => [
+                   %{
+                     "name" => "i",
+                     "type" => %{"name" => "int", "bitWidth" => 32, "isSigned" => true},
+                     "nullable" => true,
+                     "children" => []
+                   }
+                 ]
+               },
+               "batches" => [
+                 %{
+                   "count" => 2,
+                   "columns" => [
+                     %{"name" => "i", "count" => 2, "VALIDITY" => [1, 0], "DATA" => [1, 0]}
+                   ]
+                 }
+               ]
+             }
+
+      refute :jason in Application.spec(:arrow, :applications)
+    end
+
+    test "invalid JSON is a :malformed DecodeError that says where" do
+      for {text, detail} <- [
+            {"{", "unexpected end of input at position 1"},
+            {"", "unexpected end of input at position 0"},
+            {~s({"schema": nope}), "unexpected byte \"o\" at position 12"},
+            {<<"{\"schema\": \"", 255, "\"}">>, "unexpected byte <<255>> at position 12"},
+            {"[1e999]", ~s(unexpected sequence "1.0e999" at position 1)}
+          ] do
+        assert {:error, %Arrow.DecodeError{kind: :malformed, message: message}} =
+                 Json.decode(text)
+
+        assert message == "invalid JSON: " <> detail
+        assert_raise Arrow.DecodeError, message, fn -> Json.decode!(text) end
+      end
+    end
+
+    test "JSON that is not an object, or has no schema, is malformed" do
+      for text <- ["[]", "1", ~s("schema"), "null", "{}"] do
+        assert {:error, %Arrow.DecodeError{kind: :malformed}} = Json.decode(text)
+      end
+    end
+
+    test "integers beyond 64 bits survive as numbers and as strings" do
+      big =
+        57_896_044_618_658_097_711_785_492_504_343_953_926_634_992_332_820_282_019_728_792_003_956_564_819_967
+
+      type = Arrow.Type.decimal(256, 76, 0)
+      schema = Arrow.schema([Arrow.field("d", type)])
+      values = [big, -big - 1, 0, nil]
+      # Out of the type's 76-digit precision, so built by hand: what matters
+      # here is the full 256-bit range.
+      column =
+        Arrow.Array.new(type,
+          length: 4,
+          null_count: 1,
+          validity: <<0b0111>>,
+          values: Arrow.Buffer.pack_primitive(values, :int256)
+        )
+
+      json =
+        schema |> Json.encode([Arrow.record_batch(schema, [column])]) |> IO.iodata_to_binary()
+
+      # The format writes decimals as strings.
+      assert json =~ ~s("#{big}")
+      {:ok, %{batches: [%{columns: [decoded]}]}} = Json.decode(json)
+      assert decoded == column
+
+      # A producer that writes them as bare JSON numbers is read exactly too.
+      {:ok, %{batches: [%{columns: [decoded]}]}} =
+        Json.decode(String.replace(json, ~s("#{big}"), "#{big}"))
+
+      assert Arrow.Array.to_list(decoded) == values
+    end
+
+    test "floats round-trip exactly" do
+      values = [
+        0.1,
+        1.0e-5,
+        5.0e-324,
+        1.7976931348623157e308,
+        -0.0,
+        123_456.789,
+        1.0e22,
+        0.30000000000000004
+      ]
+
+      schema = Arrow.schema([Arrow.field("f", Arrow.Type.float64())])
+      column = Arrow.Array.from_list(Arrow.Type.float64(), values)
+
+      json =
+        schema |> Json.encode([Arrow.record_batch(schema, [column])]) |> IO.iodata_to_binary()
+
+      {:ok, %{batches: [%{columns: [decoded]}]}} = Json.decode(json)
+      assert decoded.values == column.values
+    end
+
+    test "an out-of-range integer in DATA is malformed, not silently wrapped" do
+      doc = %{
+        "schema" => %{
+          "fields" => [
+            %{
+              "name" => "i",
+              "type" => %{"name" => "int", "bitWidth" => 8, "isSigned" => true},
+              "nullable" => true,
+              "children" => []
+            }
+          ]
+        },
+        "batches" => [
+          %{
+            "count" => 1,
+            "columns" => [%{"name" => "i", "count" => 1, "VALIDITY" => [1], "DATA" => [300]}]
+          }
+        ]
+      }
+
+      assert {:error, %Arrow.DecodeError{kind: :malformed, message: message}} = Json.decode(doc)
+      assert message =~ "slot 0: 300 is not a valid :int8 value"
+    end
+  end
+
+  describe "deterministic output" do
+    test "dictionaries are written in ascending id order, whatever the registry's order" do
+      ids = Enum.shuffle(1..40) ++ [0, 1000, 77]
+
+      fields =
+        for id <- ids do
+          Arrow.field("c#{id}", Arrow.Type.utf8(),
+            dictionary: Arrow.dictionary_encoding(id, Arrow.Type.int8())
+          )
+        end
+
+      schema = Arrow.schema(fields)
+
+      {indices, _} =
+        Arrow.Array.dictionary_from_list(Arrow.Type.utf8(), ["a"], index_type: Arrow.Type.int8())
+
+      batch = Arrow.record_batch(schema, for(id <- ids, do: Arrow.Array.dictionary(id, indices)))
+      dictionaries = Map.new(ids, &{&1, Arrow.Array.from_list(Arrow.Type.utf8(), ["v#{&1}"])})
+      # More than 32 keys: a large map, whose iteration order is not by key.
+      refute Map.keys(dictionaries) == Enum.sort(ids)
+
+      json = schema |> Json.encode([batch], dictionaries) |> IO.iodata_to_binary()
+      written = for d <- JSON.decode!(json)["dictionaries"], do: d["id"]
+      assert written == Enum.sort(ids)
+
+      {:ok, decoded} = Json.decode(json)
+      assert decoded.dictionaries == dictionaries
+    end
+
+    test "metadata is written in key order" do
+      metadata = Map.new(1..40, &{"k#{&1}", "v"})
+
+      schema =
+        Arrow.schema([Arrow.field("i", Arrow.Type.int8(), metadata: metadata)],
+          metadata: metadata
+        )
+
+      doc = schema |> Json.encode([]) |> IO.iodata_to_binary() |> JSON.decode!()
+
+      sorted = Enum.sort(Map.keys(metadata))
+      assert Enum.map(doc["schema"]["metadata"], & &1["key"]) == sorted
+      assert Enum.map(hd(doc["schema"]["fields"])["metadata"], & &1["key"]) == sorted
+    end
   end
 end

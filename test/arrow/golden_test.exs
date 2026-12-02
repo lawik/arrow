@@ -47,15 +47,15 @@ defmodule Arrow.GoldenTest do
         payload = decode!("primitives", unquote(ext))
 
         assert Enum.map(payload.schema.fields, &{&1.name, &1.type}) == [
-                 {"i32", %Type.Int{bit_width: 32, signed: true}},
-                 {"u8", %Type.Int{bit_width: 8, signed: false}},
-                 {"f64", %Type.FloatingPoint{precision: :double}},
-                 {"b", %Type.Bool{}},
-                 {"s", %Type.Utf8{}},
-                 {"bin", %Type.Binary{}},
-                 {"d32", %Type.Date{unit: :day}},
-                 {"ts_us", %Type.Timestamp{unit: :microsecond, timezone: "UTC"}},
-                 {"dec", %Type.Decimal{bit_width: 128, precision: 10, scale: 2}}
+                 {"i32", Type.int32()},
+                 {"u8", Type.uint8()},
+                 {"f64", Type.float64()},
+                 {"b", Type.bool()},
+                 {"s", Type.utf8()},
+                 {"bin", Type.binary()},
+                 {"d32", Type.date32()},
+                 {"ts_us", Type.timestamp(:microsecond, "UTC")},
+                 {"dec", Type.decimal(128, 10, 2)}
                ]
 
         assert columns_as_lists(payload) == [
@@ -75,9 +75,9 @@ defmodule Arrow.GoldenTest do
         payload = decode!("nested", unquote(ext))
 
         assert Enum.map(payload.schema.fields, &{&1.name, &1.type}) == [
-                 {"l", %Type.List{}},
-                 {"st", %Type.Struct{}},
-                 {"m", %Type.Map{keys_sorted: false}}
+                 {"l", Type.list()},
+                 {"st", Type.struct()},
+                 {"m", Type.map(false)}
                ]
 
         [_, st_field, _] = payload.schema.fields
@@ -94,12 +94,10 @@ defmodule Arrow.GoldenTest do
         payload = decode!("dictionary", unquote(ext))
 
         assert [field] = payload.schema.fields
-        assert field.type == %Type.Utf8{}
+        assert field.type == Type.utf8()
 
-        assert %Type.DictionaryEncoding{
-                 index_type: %Type.Int{bit_width: 8, signed: true},
-                 is_ordered: false
-               } = field.dictionary
+        assert %{index_type: %{name: :int, bit_width: 8, signed: true}, is_ordered: false} =
+                 field.dictionary
 
         assert [{_id, dict_values}] = Map.to_list(payload.dictionaries)
         assert Logical.to_list(dict_values, %{}) == ["a", "b", "c"]

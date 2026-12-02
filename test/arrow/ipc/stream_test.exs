@@ -5,34 +5,32 @@
 defmodule Arrow.Ipc.StreamTest do
   use ExUnit.Case, async: true
 
-  alias Arrow.{Array, Buffer, Field, RecordBatch, Schema, Type}
+  alias Arrow.{Array, Buffer, Type}
   alias Arrow.Ipc.Stream
 
   defp int32_array(values) do
-    %Array.Int32{
+    Array.new(Type.int32(),
       length: length(values),
       null_count: 0,
       validity: nil,
       values: Buffer.pack_primitive(values, :int32)
-    }
+    )
   end
 
   defp utf8_array(strings) do
     lengths = Enum.map(strings, &byte_size/1)
 
-    %Array.Utf8{
+    Array.new(Type.utf8(),
       length: length(strings),
       null_count: 0,
       validity: nil,
       offsets: Buffer.pack_int32_offsets(lengths),
       values: IO.iodata_to_binary(strings)
-    }
+    )
   end
 
   test "empty stream (schema only, no batches)" do
-    schema = %Schema{
-      fields: [%Field{name: "x", type: %Type.Int{bit_width: 32, signed: true}, nullable: false}]
-    }
+    schema = Arrow.schema([Arrow.field("x", Type.int32(), nullable: false)])
 
     encoded = Stream.encode(schema, [])
     assert is_binary(encoded)
@@ -43,11 +41,9 @@ defmodule Arrow.Ipc.StreamTest do
   end
 
   test "single batch round-trip" do
-    schema = %Schema{
-      fields: [%Field{name: "x", type: %Type.Int{bit_width: 32, signed: true}, nullable: false}]
-    }
+    schema = Arrow.schema([Arrow.field("x", Type.int32(), nullable: false)])
 
-    batch = %RecordBatch{schema: schema, length: 3, columns: [int32_array([10, 20, 30])]}
+    batch = Arrow.record_batch(schema, [int32_array([10, 20, 30])], length: 3)
 
     encoded = Stream.encode(schema, [batch])
     {:ok, decoded} = Stream.decode(encoded)
@@ -57,24 +53,19 @@ defmodule Arrow.Ipc.StreamTest do
   end
 
   test "multi-batch round-trip" do
-    schema = %Schema{
-      fields: [
-        %Field{name: "n", type: %Type.Int{bit_width: 32, signed: true}, nullable: false},
-        %Field{name: "s", type: %Type.Utf8{}, nullable: false}
-      ]
-    }
+    schema =
+      Arrow.schema([
+        Arrow.field("n", Type.int32(), nullable: false),
+        Arrow.field("s", Type.utf8(), nullable: false)
+      ])
 
-    batch1 = %RecordBatch{
-      schema: schema,
-      length: 2,
-      columns: [int32_array([1, 2]), utf8_array(["foo", "bar"])]
-    }
+    batch1 =
+      Arrow.record_batch(schema, [int32_array([1, 2]), utf8_array(["foo", "bar"])], length: 2)
 
-    batch2 = %RecordBatch{
-      schema: schema,
-      length: 3,
-      columns: [int32_array([3, 4, 5]), utf8_array(["", "baz", "quux"])]
-    }
+    batch2 =
+      Arrow.record_batch(schema, [int32_array([3, 4, 5]), utf8_array(["", "baz", "quux"])],
+        length: 3
+      )
 
     encoded = Stream.encode(schema, [batch1, batch2])
     {:ok, decoded} = Stream.decode(encoded)
@@ -84,9 +75,7 @@ defmodule Arrow.Ipc.StreamTest do
   end
 
   test "framing has 8-byte aligned metadata" do
-    schema = %Schema{
-      fields: [%Field{name: "x", type: %Type.Int{bit_width: 32, signed: true}, nullable: false}]
-    }
+    schema = Arrow.schema([Arrow.field("x", Type.int32(), nullable: false)])
 
     encoded = Stream.encode(schema, [])
 

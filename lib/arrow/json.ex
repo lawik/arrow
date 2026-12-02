@@ -13,7 +13,19 @@ defmodule Arrow.Json do
   encoded as `0`/`1` arrays, and offsets are explicit.
 
   The reader is in `Arrow.Json.Reader`; the writer in `Arrow.Json.Writer`. This
-  module exposes thin shortcuts that round-trip via `Jason`.
+  module exposes thin shortcuts that go through Elixir's built-in `JSON`
+  module, so no JSON library is needed.
+
+  ## Non-finite floats
+
+  The format writes floating point data as JSON numbers, and JSON has no
+  number for NaN or the infinities: the integration format cannot
+  represent them (the Arrow integration data generators never produce
+  them). `encode/3` therefore raises `ArgumentError`, naming the column
+  and slot, for a float column with a non-null `:nan`, `:infinity` or
+  `:neg_infinity` slot, and `decode/1` reports a document with anything
+  but a number in a float column as `:malformed`. Use the IPC formats for
+  such data.
 
   ## Errors
 
@@ -28,9 +40,9 @@ defmodule Arrow.Json do
 
   @typedoc "Everything a decoded document carries: schema, dictionary registry, batches."
   @type payload :: %{
-          schema: Arrow.Schema.t(),
+          schema: Arrow.schema(),
           dictionaries: %{optional(non_neg_integer()) => Arrow.Array.t()},
-          batches: [Arrow.RecordBatch.t()]
+          batches: [Arrow.record_batch()]
         }
 
   @doc """
@@ -51,17 +63,40 @@ defmodule Arrow.Json do
   end
 
   def decode(json) when is_binary(json) do
-    case Jason.decode(json) do
-      {:ok, decoded} ->
-        decode(decoded)
-
-      {:error, %Jason.DecodeError{} = e} ->
-        {:error,
-         %Arrow.DecodeError{kind: :malformed, message: "invalid JSON: " <> Exception.message(e)}}
+    case JSON.decode(json) do
+      {:ok, %{} = decoded} -> decode(decoded)
+      {:ok, _not_an_object} -> {:error, not_an_object()}
+      {:error, reason} -> {:error, invalid_json(reason)}
     end
   end
 
   def decode(%{} = map), do: Reader.read(map)
+
+  defp not_an_object(),
+    do: %Arrow.DecodeError{kind: :malformed, message: "JSON document is not an object"}
+
+  defp invalid_json(reason) do
+    detail =
+      case reason do
+        {:unexpected_end, position} ->
+          "unexpected end of input at position #{position}"
+
+        {:invalid_byte, position, byte} ->
+          "unexpected byte #{inspect(<<byte>>)} at position #{position}"
+
+        # OTP's typespec says {tag, binary, position}, but the decoder
+        # also produces {tag, position, binary}; inspecting both sides
+        # copes with either.
+        {:unexpected_sequence, a, b} ->
+          {sequence, position} = if is_binary(a), do: {a, b}, else: {b, a}
+          "unexpected sequence #{inspect(sequence)} at position #{inspect(position)}"
+
+        other ->
+          inspect(other)
+      end
+
+    %Arrow.DecodeError{kind: :malformed, message: "invalid JSON: " <> detail}
+  end
 
   @doc """
   Like `decode/1`, but returns the payload directly and raises
@@ -77,17 +112,21 @@ defmodule Arrow.Json do
 
   @doc """
   Encodes a schema plus record batches (and optional dictionaries
-  registry) into the Arrow integration JSON form.
+  registry) into the Arrow integration JSON form, as iodata.
+
+  Dictionaries are written in ascending id order and metadata in key
+  order, so the output is deterministic. Raises `ArgumentError` for data
+  the format cannot represent (see "Non-finite floats" above).
   """
   @spec encode(
-          Arrow.Schema.t(),
-          [Arrow.RecordBatch.t()],
+          Arrow.schema(),
+          [Arrow.record_batch()],
           %{optional(non_neg_integer()) => Arrow.Array.t()}
         ) :: iodata()
-  def encode(%Arrow.Schema{} = schema, batches, dictionaries \\ %{})
+  def encode(%{fields: _, metadata: _} = schema, batches, dictionaries \\ %{})
       when is_list(batches) and is_map(dictionaries) do
     schema
     |> Writer.write(batches, dictionaries)
-    |> Jason.encode_to_iodata!()
+    |> JSON.encode_to_iodata!()
   end
 end

@@ -59,6 +59,10 @@ defmodule Arrow.Ipc.FileFixturesTest do
                {:ok, from_json} <- safe_decode(:json, json_bin) do
             assert Arrow.Logical.payloads_equivalent?(from_file, from_json),
                    "payloads diverged between .arrow_file and .json.gz for #{unquote(name)}"
+
+            # The random-access reader over the file on disk sees exactly
+            # the same file.
+            assert random_access(unquote(path)) == from_file
           else
             {:skip, msg} ->
               IO.puts(:stderr, "  ⚠ skipped #{unquote(name)}: #{msg}")
@@ -67,8 +71,26 @@ defmodule Arrow.Ipc.FileFixturesTest do
       end
     end
 
-    defp safe_decode(:file, bin), do: classify(:file, Arrow.Ipc.File.decode(bin))
+    # Foreign data must pass the strictest validation level.
+    defp safe_decode(:file, bin),
+      do: classify(:file, Arrow.Ipc.File.decode(bin, validate: :full))
+
     defp safe_decode(:json, bin), do: classify(:json, Arrow.Json.decode(bin))
+
+    defp random_access(path) do
+      {:ok, reader} = Arrow.Ipc.File.open(path, validate: :full)
+      {:ok, dictionaries} = Arrow.Ipc.File.read_dictionaries(reader)
+
+      batches =
+        for index <- 0..(Arrow.Ipc.File.batch_count(reader) - 1)//1 do
+          {:ok, batch} = Arrow.Ipc.File.read_batch(reader, index)
+          assert {:ok, batch.length} == Arrow.Ipc.File.batch_length(reader, index)
+          batch
+        end
+
+      :ok = Arrow.Ipc.File.close(reader)
+      %{schema: reader.schema, dictionaries: dictionaries, batches: batches}
+    end
 
     defp classify(source, result) do
       case result do
