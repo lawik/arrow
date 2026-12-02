@@ -97,8 +97,13 @@ defmodule Arrow do
   `Arrow.Array.copy/1` on what is kept, to detach it.
   """
 
-  @typedoc "Free-form string key/value metadata on a schema or a field."
-  @type metadata :: %{optional(String.t()) => String.t()}
+  @typedoc """
+  Free-form key/value metadata on a schema or a field. Keys are strings
+  (the IPC encoders and decoders insist on UTF-8); values usually are,
+  but the format's producers also put binary data there, and decoded
+  values are passed through as the bytes they are.
+  """
+  @type metadata :: %{optional(String.t()) => binary()}
 
   @typedoc """
   Ordered list of fields plus schema-level metadata. Describes the columns
@@ -387,9 +392,15 @@ defmodule Arrow do
     within the values);
   - the validity bitmap has exactly `null_count` unset bits;
   - with `:dictionaries`, every non-null dictionary index is within its
-    dictionary.
+    dictionary;
+  - every non-null value of a `:utf8` or `:large_utf8` array is valid
+    UTF-8 (the bytes under a null slot may be anything, as may the index
+    under one).
 
-  Neither level checks that `:utf8` values are valid UTF-8.
+  The `:basic` level does not look at values, so a `:utf8` array that
+  passes it may hold bytes that are not UTF-8: `Arrow.Array.to_list/2`
+  returns them as they are. Validate at `:full` (the decoders' `validate:
+  :full`) before treating the values of untrusted input as strings.
 
       iex> schema = Arrow.schema([Arrow.field("id", Arrow.Type.int64())])
       iex> column = Arrow.Array.new(Arrow.Type.int64(), length: 1000, values: <<1::little-64>>)
@@ -633,8 +644,11 @@ defmodule Arrow do
     do: check_buffer(array, :values, n * width)
 
   defp check_layout(:variable_binary, width, array, _field, ctx) do
-    with :ok <- check_buffer(array, :values, 0) do
-      check_offsets(array, width, byte_size(array.values), "values bytes", ctx)
+    with :ok <- check_buffer(array, :values, 0),
+         :ok <- check_offsets(array, width, byte_size(array.values), "values bytes", ctx) do
+      if ctx.full and array.type.name in [:utf8, :large_utf8],
+        do: check_utf8(array, width * 8),
+        else: :ok
     end
   end
 
@@ -658,6 +672,60 @@ defmodule Arrow do
     with {:ok, children} <- struct_children(array),
          {:ok, fields} <- member_fields(field, length(children)) do
       check_struct_members(children, fields, n, ctx, 0)
+    end
+  end
+
+  # Runs after check_offsets/5 at the :full level: the offsets are known
+  # to be monotonic and to lie within the values.
+  #
+  # The values the offsets span are checked in one pass, as one string;
+  # if that is valid and every slot starts at a character boundary, every
+  # slot is valid. Only when that fails are the slots looked at one by
+  # one, to name the offending one — or to find that the invalid bytes
+  # all lie under null slots, which may hold anything.
+  defp check_utf8(%{length: 0}, _bits), do: :ok
+
+  defp check_utf8(%{length: n, offsets: offsets, values: values} = array, bits) do
+    <<first::little-signed-size(^bits), rest::binary>> = offsets
+    skip = (n - 1) * div(bits, 8)
+    <<_::binary-size(^skip), last::little-signed-size(^bits), _::binary>> = rest
+
+    if String.valid?(binary_part(values, first, last - first), :fast_ascii) and
+         character_boundaries?(rest, n - 1, bits, {values, last}) do
+      :ok
+    else
+      validity = if array.null_count == 0, do: nil, else: Map.get(array, :validity)
+
+      case invalid_utf8_slot(rest, 0, n, bits, first, {values, validity}) do
+        nil -> :ok
+        slot -> {:error, "the value at slot #{slot} is not valid UTF-8"}
+      end
+    end
+  end
+
+  # Whether none of the next `count` offsets points into the middle of a
+  # character (at a continuation byte, 0b10xxxxxx). The last offset of
+  # the array is not among them, and nothing starts where that one
+  # points, which may be the end of the buffer.
+  defp character_boundaries?(_offsets, 0, _bits, _values), do: true
+
+  defp character_boundaries?(offsets, count, bits, {values, last} = buffer) do
+    <<offset::little-signed-size(^bits), rest::binary>> = offsets
+
+    (offset == last or Bitwise.band(:binary.at(values, offset), 0xC0) != 0x80) and
+      character_boundaries?(rest, count - 1, bits, buffer)
+  end
+
+  defp invalid_utf8_slot(_offsets, n, n, _bits, _start, _buffers), do: nil
+
+  defp invalid_utf8_slot(offsets, slot, n, bits, start, {values, validity} = buffers) do
+    <<stop::little-signed-size(^bits), rest::binary>> = offsets
+
+    if String.valid?(binary_part(values, start, stop - start), :fast_ascii) or
+         not Arrow.Buffer.valid?(validity, slot) do
+      invalid_utf8_slot(rest, slot + 1, n, bits, stop, buffers)
+    else
+      slot
     end
   end
 

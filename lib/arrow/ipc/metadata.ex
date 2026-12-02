@@ -22,6 +22,15 @@ defmodule Arrow.Ipc.Metadata do
   # union variants included): whatever the bytes, the only exception that
   # leaves this module on the decode side is Arrow.DecodeError.
   #
+  # Strings: FlatBuffers does not check that its strings are UTF-8, and
+  # this library hands field names, metadata keys and timezones out as
+  # Elixir strings. They are checked here in both directions: decoding a
+  # schema with a name that is not UTF-8 raises Arrow.DecodeError (kind
+  # :malformed), encoding one raises ArgumentError. Metadata *values* are
+  # passed through as bytes: producers do put binary data there (the
+  # serialized metadata of an extension type, say), and Arrow C++ and
+  # pyarrow read and write it.
+  #
   # Type coverage: every Tier 1 + Tier 2 logical type plus LargeUtf8,
   # LargeBinary, LargeList, and Interval. The remaining variants
   # (LargeListView, ListView, BinaryView, Utf8View, RunEndEncoded, Union,
@@ -116,6 +125,13 @@ defmodule Arrow.Ipc.Metadata do
 
   defp decoded!({:ok, table}, _what), do: table
 
+  # Tensor and SparseTensor are left out of the generated codec.
+  defp decoded!({:error, {:excluded_union_member, kind}}, _what) do
+    raise Arrow.DecodeError,
+      kind: :unsupported,
+      message: "unsupported: #{kind} messages are out of scope for this library"
+  end
+
   defp decoded!({:error, reason}, what) do
     raise Arrow.DecodeError, kind: :malformed, message: "malformed #{what}: " <> reason(reason)
   end
@@ -188,7 +204,7 @@ defmodule Arrow.Ipc.Metadata do
 
   defp to_fb_field(%{name: _, type: _} = f) do
     %{
-      name: f.name,
+      name: encodable!(f.name, "field name"),
       nullable: f.nullable,
       type: type_to_fb(f.type),
       dictionary: dictionary_to_fb(f.dictionary),
@@ -199,7 +215,7 @@ defmodule Arrow.Ipc.Metadata do
 
   defp from_fb_field(f) do
     %{
-      name: f.name || "",
+      name: utf8!(f.name || "", "field name"),
       nullable: f.nullable,
       type: type_from_fb(f.type),
       dictionary: dictionary_from_fb(f.dictionary),
@@ -263,7 +279,7 @@ defmodule Arrow.Ipc.Metadata do
   end
 
   defp type_to_fb(%{name: :timestamp, unit: u, timezone: tz}) do
-    {:Timestamp, %{unit: fb_time_unit(u), timezone: tz || ""}}
+    {:Timestamp, %{unit: fb_time_unit(u), timezone: encodable!(tz || "", "timezone")}}
   end
 
   defp type_to_fb(%{name: :duration, unit: u}) do
@@ -330,7 +346,11 @@ defmodule Arrow.Ipc.Metadata do
     do: %{name: :time, bit_width: bw, unit: from_fb_time_unit(u)}
 
   defp type_from_fb({:Timestamp, %{unit: u, timezone: tz}}) when u != nil,
-    do: %{name: :timestamp, unit: from_fb_time_unit(u), timezone: nil_if_empty(tz)}
+    do: %{
+      name: :timestamp,
+      unit: from_fb_time_unit(u),
+      timezone: nil_if_empty(tz && utf8!(tz, "timezone"))
+    }
 
   defp type_from_fb({:Duration, %{unit: u}}) when u != nil,
     do: %{name: :duration, unit: from_fb_time_unit(u)}
@@ -396,10 +416,32 @@ defmodule Arrow.Ipc.Metadata do
   ## ---------------------------------------------------------------------
 
   defp metadata_to_fb(map) when map_size(map) == 0, do: nil
-  defp metadata_to_fb(map), do: Enum.map(map, fn {k, v} -> %{key: k, value: v} end)
+
+  defp metadata_to_fb(map),
+    do: Enum.map(map, fn {k, v} -> %{key: encodable!(k, "metadata key"), value: v} end)
 
   # An absent key or value reads as the empty string, as in Arrow C++.
-  defp metadata_from_fb(list), do: Map.new(list, fn %{key: k, value: v} -> {k || "", v || ""} end)
+  defp metadata_from_fb(list) do
+    Map.new(list, fn %{key: k, value: v} -> {utf8!(k || "", "metadata key"), v || ""} end)
+  end
+
+  defp utf8!(string, what) do
+    if String.valid?(string, :fast_ascii),
+      do: string,
+      else:
+        malformed!("a #{what} of the schema is not valid UTF-8: #{inspect(string, limit: 32)}")
+  end
+
+  # What is not a binary at all is left for the codec to refuse.
+  defp encodable!(string, what) do
+    if is_binary(string) and not String.valid?(string, :fast_ascii) do
+      raise ArgumentError,
+            "cannot encode: a #{what} of the schema is not valid UTF-8: " <>
+              inspect(string, limit: 32)
+    end
+
+    string
+  end
 
   ## ---------------------------------------------------------------------
   ## Misc

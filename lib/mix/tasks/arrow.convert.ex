@@ -19,6 +19,12 @@ defmodule Mix.Tasks.Arrow.Convert do
   Exits non-zero with a readable message on malformed or unsupported
   input, leaving no output file behind.
 
+  `--compression lz4` or `--compression zstd` compresses the record
+  batch and dictionary bodies of the output (ZSTD needs OTP 28 or
+  later); without it the output is not compressed, whatever the input
+  was. Converting with `--to` naming the input's own format is therefore
+  the way to compress or decompress a file or stream in place.
+
   Neither side is loaded into memory: the input is read and the output
   written one message at a time.
 
@@ -35,14 +41,21 @@ defmodule Mix.Tasks.Arrow.Convert do
 
   @impl Mix.Task
   def run(argv) do
-    {opts, args} = OptionParser.parse!(argv, strict: [to: :string])
+    {opts, args} = OptionParser.parse!(argv, strict: [to: :string, compression: :string])
 
     {in_path, out_path} =
       case args do
-        [in_path, out_path] -> {in_path, out_path}
-        _ -> Mix.raise("usage: mix arrow.convert <input> <output> [--to file|stream]")
+        [in_path, out_path] ->
+          {in_path, out_path}
+
+        _ ->
+          Mix.raise(
+            "usage: mix arrow.convert <input> <output> [--to file|stream] " <>
+              "[--compression lz4|zstd]"
+          )
       end
 
+    write_opts = write_opts(opts)
     in_format = detect(in_path)
     out_format = out_format(opts, in_format)
 
@@ -56,7 +69,7 @@ defmodule Mix.Tasks.Arrow.Convert do
     counts =
       try do
         File.open!(tmp_path, [:write, :binary, :raw], fn out ->
-          convert(in_format, in_path, out_format, out)
+          convert(in_format, in_path, {out_format, write_opts}, out)
         end)
       rescue
         e in ArgumentError ->
@@ -67,7 +80,8 @@ defmodule Mix.Tasks.Arrow.Convert do
           File.rm(tmp_path)
           Mix.raise("failed to decode #{in_path}: #{Exception.message(e)}")
 
-        e in Mix.Error ->
+        # Whatever else goes wrong, nothing is left behind.
+        e ->
           File.rm(tmp_path)
           reraise e, __STACKTRACE__
       end
@@ -95,6 +109,24 @@ defmodule Mix.Tasks.Arrow.Convert do
       "stream" -> :stream
       other -> Mix.raise(~s(--to must be "file" or "stream", got: #{other}))
     end
+  end
+
+  defp write_opts(opts) do
+    case Keyword.get(opts, :compression) do
+      nil -> []
+      "none" -> []
+      lz4 when lz4 in ["lz4", "lz4_frame"] -> [compression: :lz4_frame]
+      "zstd" -> zstd_opts()
+      other -> Mix.raise(~s(--compression must be "lz4", "zstd" or "none", got: #{other}))
+    end
+  end
+
+  defp zstd_opts() do
+    # Refused here, before the output is opened.
+    {_head, _writer} = IpcStream.writer(Arrow.schema([]), compression: :zstd)
+    [compression: :zstd]
+  rescue
+    e in ArgumentError -> Mix.raise(Exception.message(e))
   end
 
   defp opposite(:file), do: :stream
@@ -136,7 +168,7 @@ defmodule Mix.Tasks.Arrow.Convert do
     |> write_events(out_format, out)
   end
 
-  defp write_events(events, out_format, out) do
+  defp write_events(events, {out_format, write_opts}, out) do
     mod = if out_format == :file, do: IpcFile, else: IpcStream
 
     # `dictionaries` is the registry the decoder holds anyway; the bytes
@@ -144,7 +176,7 @@ defmodule Mix.Tasks.Arrow.Convert do
     {writer, _dictionaries, counts} =
       Enum.reduce(events, {nil, %{}, %{batches: 0, dictionaries: 0}}, fn
         {:schema, schema}, {nil, dictionaries, counts} ->
-          {head, writer} = mod.writer(schema)
+          {head, writer} = mod.writer(schema, write_opts)
           write(out, head)
           {writer, dictionaries, counts}
 

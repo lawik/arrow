@@ -46,7 +46,7 @@ defmodule Arrow.Ipc.Compression do
   #
   # Encode side: compress_body/3 takes the uncompressed buffers of a body
   # in order and returns descriptors, the body as iodata and its length,
-  # in the shape Arrow.Ipc.Body.encode_to_iodata/1 produces them. Each
+  # in the shape Arrow.Ipc.Body.encode_to_iodata/2 produces them. Each
   # buffer becomes its int64 length prefix plus either the compressed data
   # or, when compressing does not make it smaller, the buffer itself
   # (prefix -1), which is then referenced rather than copied.

@@ -22,7 +22,8 @@ files in the default test suite.
 ```
 
 Requires Elixir 1.18 or later (for the built-in `JSON` module) on OTP 27
-or later. Reading ZSTD-compressed data needs OTP 28.
+or later. ZSTD compression, reading and writing, needs OTP 28; LZ4 works
+everywhere.
 
 Upgrading from 0.1? The structs are gone; see the
 [changelog](CHANGELOG.md).
@@ -58,8 +59,9 @@ Enum.map(decoded.columns, &Array.to_list/1)
 #=> [[1, 2, 3], ["a", nil, "c"], [["x", "y"], [], nil]]
 ```
 
-`Arrow.Ipc.File.encode/3` and `decode/2` do the same for the file
-format. Decoders return `{:ok, payload}` or
+`Arrow.Ipc.File.encode/4` and `decode/2` do the same for the file
+format, and every encoder takes `compression: :lz4_frame` (or `:zstd`)
+to compress what it writes. Decoders return `{:ok, payload}` or
 `{:error, %Arrow.DecodeError{kind: :unsupported | :malformed}}`; the
 `decode!` variants raise it.
 
@@ -122,7 +124,7 @@ it and raise `ArgumentError` for data that is not.
 Nothing has to be in memory at once.
 
 **Lazy streams.** `stream!/2` decodes any enumerable of
-binaries lazily, and `encode_stream/3` encodes any enumerable of record
+binaries lazily, and `encode_stream/4` encodes any enumerable of record
 batches lazily; each holds one message at a time:
 
 ```elixir
@@ -149,10 +151,11 @@ UART. Like `File.stream!/2`, the enumerable of `stream!/2` raises
 that came before the damage.
 
 **Writing a stream** as batches come into being — every piece is iodata
-that references your buffers; nothing is copied or flattened:
+that references your buffers; nothing is copied or flattened (unless you
+ask for compression, which builds each body anew, smaller):
 
 ```elixir
-{head, writer} = ArrowStream.writer(schema, dictionaries)
+{head, writer} = ArrowStream.writer(schema, dictionaries)   # or: ..., compression: :lz4_frame)
 :ok = :gen_tcp.send(socket, head)
 
 # for every batch:
@@ -168,7 +171,7 @@ that references your buffers; nothing is copied or flattened:
 
 The writer checks that every batch has the stream's schema and that its
 dictionaries have been written; it holds no data. The frame builders
-underneath it (`schema_message_frame/1`, `record_batch_message_frame/1`,
+underneath it (`schema_message_frame/1`, `record_batch_message_frame/2`,
 `dictionary_batch_message_frame/4`, `eos/0`) build single messages
 without those checks.
 
@@ -203,7 +206,7 @@ copied once and its metadata parsed once.
 ```elixir
 alias Arrow.Ipc.File, as: ArrowFile
 
-{head, writer} = ArrowFile.writer(schema)
+{head, writer} = ArrowFile.writer(schema, compression: :lz4_frame)
 IO.binwrite(device, head)
 
 # for every batch:
@@ -267,8 +270,14 @@ flips every bit of sample streams and files to hold them to that.
   large as the lengths claim, offsets stay within their values, types
   match the schema. `validate: :full` additionally walks the data —
   offsets are monotonic, null counts match the bitmaps, dictionary
-  indices are in range — at a cost linear in the rows. Use it when the
-  values will be trusted as well as the structure.
+  indices are in range, `:utf8` values are valid UTF-8 — at a cost
+  linear in the rows. Use it when the values will be trusted as well as
+  the structure: at the default level a `:utf8` column can hold any
+  bytes, and `Arrow.Array.to_list/2` returns them as they are.
+- **Names are strings.** A schema whose field names, metadata keys or
+  timezones are not valid UTF-8 is `:malformed` at either level (and the
+  encoders refuse to write one). Metadata *values* are bytes: producers
+  put binary data there, and it is passed through.
 - **`max_message_size:`** bounds the bytes the incremental decoder will
   buffer for one message (default 64 MiB) and what a compressed body may
   expand to. A message that declares more is refused when its length is
@@ -292,21 +301,49 @@ decoder =
   )
 ```
 
-Not checked: that `:utf8` values are valid UTF-8, and that field names
-are.
+Two costs these limits bound only indirectly:
+
+- **Delta dictionaries.** The incremental decoder hands out every
+  dictionary as one flat array, so each delta message makes a new array
+  the size of the whole dictionary: a peer can have the device copy a
+  dictionary of up to `max_message_size` (and more, as deltas add up to
+  `max_rows` values) once per delta message of a hundred bytes — and
+  the events of one `feed/2` call are returned together, so a chunk full
+  of deltas comes back as that many dictionaries at once (4,000 deltas
+  to a 1.4 MB dictionary, a 2.8 MB stream fed in one piece: 5.7 GB).
+  Where dictionaries come from outside, keep `max_message_size` and
+  `max_rows` small, feed chunks of a size the device can afford
+  (the events of a chunk hold at most one dictionary per delta message
+  in it), and do not hold on to the `{:dictionary, ...}` events or
+  registries of earlier batches. `Arrow.Ipc.Stream.decode/2` and the
+  file readers join a dictionary and its deltas once, whatever their
+  number.
+- **Whole-input decoding of compressed data.**
+  `Arrow.Ipc.Stream.decode/2` and `Arrow.Ipc.File.decode/2` return
+  everything at once, so the result is as large as all the bodies
+  decompressed. `max_message_size` bounds each body, not their sum;
+  decode a message at a time (`stream!/2`, `feed/2`,
+  `Arrow.Ipc.File.read_batch/2`) to bound what is in memory.
 
 ## Format notes
 
 - **Compression**: bodies compressed with `LZ4_FRAME` or `ZSTD` are
-  decompressed on reading. LZ4 is implemented in Elixir; ZSTD uses OTP
-  28's `:zstd` and is an `:unsupported` error on OTP 27. Nothing is
-  compressed on writing.
+  decompressed on reading, and written with the `compression:` option
+  of every encoder, writer and frame builder (`:lz4_frame` or `:zstd`,
+  plus `compression_level:` for ZSTD). LZ4 is implemented in Elixir,
+  both ways; ZSTD uses OTP 28's `:zstd`, and on OTP 27 reading it is an
+  `:unsupported` error and asking to write it an `ArgumentError`.
+  Compression is per message and per buffer: a batch whose body does not
+  get smaller (a few rows, data that is compressed already) is written
+  plain, and a buffer that does not shrink is stored as it is inside a
+  body that does. Both are what pyarrow and Arrow C++ expect.
 - **Dictionaries**: a stream may replace a dictionary between batches,
   and streams and files may extend one with a *delta*. Both are read,
   and both can be written (`delta: true`). The incremental decoder hands
   every batch the registry in effect for it; a delta makes a new
   dictionary array (`Arrow.Array.concat/1`) and leaves the registries
-  handed out earlier as they were.
+  handed out earlier as they were. `decode/2` and the file readers join
+  a dictionary and all its deltas once.
   `Arrow.Ipc.Stream.decode/2` returns one registry for the whole stream:
   where a dictionary was replaced after batches used it, the entry is
   the old values followed by the new, and the batches after the
@@ -341,6 +378,7 @@ time:
 ```sh
 mix arrow.inspect data.arrow             # schema, batch row counts, dictionaries
 mix arrow.convert data.arrow out.stream  # file ↔ stream, input auto-detected
+mix arrow.convert in.arrow out.arrow --to file --compression lz4   # or zstd
 ```
 
 ## Coverage
@@ -357,7 +395,7 @@ and columns.
 IPC: stream framing, file format (magic + Footer + Block descriptors),
 Schema, RecordBatch and DictionaryBatch messages (replacement and delta),
 end-of-stream markers, legacy framing on reading, LZ4 and ZSTD body
-decompression.
+compression and decompression.
 
 ## Limitations
 
@@ -365,11 +403,16 @@ decompression.
 - Union (sparse + dense), `BinaryView` / `Utf8View`,
   `ListView` / `LargeListView`, `RunEndEncoded`, and `Float16` are
   rejected on decode and absent from the data model.
-- Compression is read-only; ZSTD needs OTP 28; LZ4 frames that use an
-  external dictionary or the legacy frame format are rejected.
-- Every delta `DictionaryBatch` copies its dictionary (the result is a
-  new, flat array), so a stream of many small deltas to a large
-  dictionary is slow to read.
+- ZSTD needs OTP 28. LZ4 frames that use an external dictionary or the
+  legacy frame format are rejected. The LZ4 compressor is the fast,
+  greedy one (no high-compression mode), and it runs on the BEAM: see
+  "Footprint and speed" for what that costs.
+- In the incremental stream decoder every delta `DictionaryBatch` copies
+  its dictionary (each event carries a new, flat array), so a stream of
+  many small deltas to a large dictionary is slow to read that way, and
+  costly to keep the events of. `decode/2` and the file readers join
+  once. A dictionary that grows in place is not something BEAM binaries
+  offer without the data model becoming chunked.
 - `Arrow.Ipc.Stream.decode/2` rejects a dictionary replacement after a
   batch in the two cases named under "Format notes"; the incremental
   decoder reads them.
@@ -382,23 +425,42 @@ decompression.
 - A slice of a variable-size or list column is encoded with the whole
   values buffer (or child array) it shares with its source, which is
   valid but not compact. `Arrow.Array.copy/1` compacts it first.
-- UTF-8 is not validated.
+- UTF-8 in `:utf8` values is only validated at `validate: :full`.
 - The integration JSON format cannot carry NaN or infinities;
   `Arrow.Json.encode/3` raises for them.
 
-## Footprint
+## Footprint and speed
 
-Compiled for production (`MIX_ENV=prod`, Elixir 1.20 / OTP 29):
+Compiled for production (`MIX_ENV=prod`, Elixir 1.20 / OTP 29; 1 KB is
+1024 bytes):
 
 | | 0.1.0 | 0.2.0 |
 | --- | --- | --- |
 | modules (incl. 2 Mix tasks) | 136 | 17 |
-| BEAM files, stripped | 234 KB | 136 KB |
-| loaded code | 1,279 KB | 805 KB |
+| BEAM files, stripped | 234 KB | 144 KB |
+| loaded code | 1,279 KB | 858 KB |
 | runtime dependencies | Jason (27 modules, 382 KB loaded) | none |
 
 The FlatBuffers metadata codec is 28 KB of the stripped size, in one
-module.
+module; body compression, both ways, is 11 KB; the two Mix tasks are
+10 KB.
+
+One record batch of an `int64` and a `utf8` column (strings of 17 to 18
+bytes), through `record_batch_message_frame/2` and `feed/2`, on one
+x86-64 desktop core — a device will be slower, the proportions hold:
+
+| | body | encode | decode | decode, `validate: :full` |
+| --- | --- | --- | --- | --- |
+| 1 row, plain | 40 B | 5 µs | 2 µs | 3 µs |
+| 1 row, `:lz4_frame` (written plain) | 40 B | 6 µs | 2 µs | 2 µs |
+| 1 row, `:zstd` (written plain) | 40 B | 16 µs | 2 µs | 2 µs |
+| 100,000 rows, plain | 2,822 KB | 7 µs | 2 µs | 7.5 ms |
+| 100,000 rows, `:lz4_frame` | 887 KB | 33 ms | 12 ms | 18 ms |
+| 100,000 rows, `:zstd` | 497 KB | 3.6 ms | 3.2 ms | 10 ms |
+
+Plain encoding and decoding do not touch the data, which is why their
+cost does not depend on the rows. LZ4 runs on the BEAM (about 90 MB/s
+in, 240 MB/s out, here); ZSTD is a NIF of the runtime.
 
 ## Development
 
@@ -434,6 +496,7 @@ which expands to:
 mix flatbuf.gen priv/fbs/Message.fbs priv/fbs/File.fbs priv/fbs/Schema.fbs \
     priv/fbs/Tensor.fbs priv/fbs/SparseTensor.fbs \
     --out lib --single-module Arrow.Ipc.Flatbuf --root Message --root Footer \
+    --exclude Tensor --exclude SparseTensor \
     --no-json --no-verify --no-moduledoc
 ```
 

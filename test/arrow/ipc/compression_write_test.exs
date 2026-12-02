@@ -641,20 +641,27 @@ defmodule Arrow.Ipc.CompressionWriteTest do
     test "is linear in the input size" do
       # Worst cases for a hash-chain-free matcher are still one pass: the
       # check is only that a 16 times larger input takes nowhere near 256
-      # times as long (generous, to stay robust on a loaded machine).
+      # times the work (in reductions, so that a loaded machine does not
+      # matter).
       data = fn size ->
         for i <- 1..div(size, 4), into: <<>>, do: <<rem(i * i, 50)::32-little>>
       end
 
       small = data.(64 * @kib)
       large = data.(1024 * @kib)
-      Compression.lz4_frame(small)
 
-      time = fn input ->
-        Enum.min(for _ <- 1..3, do: elem(:timer.tc(fn -> Compression.lz4_frame(input) end), 0))
+      cost = fn input ->
+        :erlang.garbage_collect()
+        {:reductions, before} = Process.info(self(), :reductions)
+        Compression.lz4_frame(input)
+        {:reductions, after_} = Process.info(self(), :reductions)
+        after_ - before
       end
 
-      assert time.(large) < max(time.(small), 500) * 80
+      {small_cost, large_cost} = {cost.(small), cost.(large)}
+
+      assert large_cost < small_cost * 48,
+             "#{small_cost} reductions for 64 KiB, #{large_cost} for 1 MiB"
     end
   end
 

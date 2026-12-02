@@ -834,32 +834,41 @@ defmodule Arrow.ArrayValuesTest do
     end
 
     test "nested and dictionary conversion is linear" do
-      # Each of these took seconds at 80k rows when conversion was quadratic
-      # (minutes at this size); linear, they take milliseconds. The bound is
-      # generous so a loaded machine does not make the test flaky.
-      n = 300_000
-      ints = Array.new(Type.int32(), length: n * 2, values: :binary.copy(<<7::little-32>>, n * 2))
-      offsets = Arrow.Buffer.pack_int32_offsets(List.duplicate(2, n))
-      list = Array.new(Type.list(), length: n, offsets: offsets, values: ints)
-      fsl = Array.new(Type.fixed_size_list(2), length: n, values: ints)
-      struct = Array.new(Type.struct(), length: n * 2, children: [ints, ints])
+      # Each of these took seconds at 80k rows when conversion was
+      # quadratic. Measured in reductions, so that a loaded machine
+      # cannot make the test fail: four times the rows may cost four
+      # times the work (and a little more), not sixteen times.
+      convert = fn n ->
+        ints =
+          Array.new(Type.int32(), length: n * 2, values: :binary.copy(<<7::little-32>>, n * 2))
 
-      entries = Array.new(Type.struct(), length: n * 2, children: [ints, ints])
-      map = Array.new(Type.map(), length: n, offsets: offsets, values: entries)
+        offsets = Arrow.Buffer.pack_int32_offsets(List.duplicate(2, n))
+        list = Array.new(Type.list(), length: n, offsets: offsets, values: ints)
+        fsl = Array.new(Type.fixed_size_list(2), length: n, values: ints)
+        struct = Array.new(Type.struct(), length: n * 2, children: [ints, ints])
 
-      dictionary = Array.from_list(Type.int32(), Enum.to_list(1..n))
-      column = Array.dictionary(0, Array.from_list(Type.int32(), Enum.to_list((n - 1)..0//-1)))
+        entries = Array.new(Type.struct(), length: n * 2, children: [ints, ints])
+        map = Array.new(Type.map(), length: n, offsets: offsets, values: entries)
 
-      {micros, _} =
-        :timer.tc(fn ->
-          assert hd(Array.to_list(list)) == [7, 7]
-          assert hd(Array.to_list(fsl)) == [7, 7]
-          assert hd(Array.to_list(struct)) == [7, 7]
-          assert hd(Array.to_list(map)) == [{7, 7}, {7, 7}]
-          assert hd(Array.to_list(column, %{0 => dictionary})) == n
-        end)
+        dictionary = Array.from_list(Type.int32(), Enum.to_list(1..n))
+        column = Array.dictionary(0, Array.from_list(Type.int32(), Enum.to_list((n - 1)..0//-1)))
 
-      assert micros < 10_000_000
+        :erlang.garbage_collect()
+        {:reductions, before} = Process.info(self(), :reductions)
+
+        assert hd(Array.to_list(list)) == [7, 7]
+        assert hd(Array.to_list(fsl)) == [7, 7]
+        assert hd(Array.to_list(struct)) == [7, 7]
+        assert hd(Array.to_list(map)) == [{7, 7}, {7, 7}]
+        assert hd(Array.to_list(column, %{0 => dictionary})) == n
+
+        {:reductions, after_} = Process.info(self(), :reductions)
+        after_ - before
+      end
+
+      small = convert.(20_000)
+      large = convert.(80_000)
+      assert large < small * 6, "#{small} reductions for 20,000 rows, #{large} for 80,000"
     end
   end
 
@@ -947,7 +956,14 @@ defmodule Arrow.ArrayValuesTest do
       result = Array.concat([Array.slice(whole, 1, 2), Array.slice(whole, 3, 1)])
 
       assert result == Array.from_list(Type.utf8(), ["bbb", "c", "dddd"])
-      assert :binary.referenced_byte_size(result.values) == byte_size(result.values)
+      # (A small binary may sit in a larger allocation of its own: on
+      # OTP 27 the eight bytes report 64.)
+      assert :binary.referenced_byte_size(result.values) < byte_size(result.values) + 64
+
+      big = Array.from_list(Type.binary(), [:binary.copy("x", 500), :binary.copy("y", 500)])
+      result = Array.concat([Array.slice(big, 1, 1), Array.slice(big, 0, 1)])
+      assert :binary.referenced_byte_size(result.values) == 1000
+      assert :binary.referenced_byte_size(Array.slice(big, 1, 1).values) == 1000
     end
 
     test "one array, and one array among empty ones, is returned as it is" do

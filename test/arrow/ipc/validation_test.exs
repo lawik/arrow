@@ -215,6 +215,56 @@ defmodule Arrow.Ipc.ValidationTest do
       assert malformed(binary, validate: :full) =~ "offsets are not monotonically non-decreasing"
     end
 
+    test "values that are not UTF-8 are caught by validate: :full" do
+      body = <<0::little-32, 1::little-32, 2::little-32, 0::32, "a", 0xFF, 0::48>>
+      binary = stream(@utf8, 2, [fnode(2)], [buffer(0, 0), buffer(0, 12), buffer(16, 2)], body)
+
+      assert {:ok, %{batches: [%{columns: [column]}]}} = Stream.decode(binary)
+      assert Array.to_list(column) == ["a", <<0xFF>>]
+
+      assert malformed(binary, validate: :full) ==
+               ~s|column 0 ("s"): the value at slot 1 is not valid UTF-8|
+
+      file = file(@utf8, 2, [fnode(2)], [buffer(0, 0), buffer(0, 12), buffer(16, 2)], body)
+      assert {:ok, _} = IpcFile.decode(file)
+
+      assert {:error, %Arrow.DecodeError{kind: :malformed, message: message}} =
+               IpcFile.decode(file, validate: :full)
+
+      assert message =~ "slot 1 is not valid UTF-8"
+
+      # Under a null slot the bytes do not matter.
+      body = <<0b01, 0::56, 0::little-32, 1::little-32, 2::little-32, 0::32, "a", 0xFF, 0::48>>
+
+      binary =
+        stream(@utf8, 2, [fnode(2, 1)], [buffer(0, 1), buffer(8, 12), buffer(24, 2)], body)
+
+      assert {:ok, %{batches: [%{columns: [column]}]}} = Stream.decode(binary, validate: :full)
+      assert Array.to_list(column) == ["a", nil]
+    end
+
+    test "the values of a dictionary that are not UTF-8 are caught by validate: :full" do
+      field = Arrow.field("d", Type.utf8(), dictionary: Arrow.dictionary_encoding(0, Type.int8()))
+      schema = Arrow.schema([field])
+      body = <<0::little-32, 1::little-32, 2::little-32, 0::32, "a", 0xFF, 0::48>>
+
+      dictionary =
+        {:DictionaryBatch,
+         %{
+           id: 0,
+           isDelta: false,
+           data: %{
+             length: 2,
+             nodes: [fnode(2)],
+             buffers: [buffer(0, 0), buffer(0, 12), buffer(16, 2)]
+           }
+         }}
+
+      binary = schema_message(schema) <> message(dictionary, body) <> Stream.eos()
+      assert {:ok, %{dictionaries: %{0 => _}}} = Stream.decode(binary)
+      assert malformed(binary, validate: :full) == "the value at slot 1 is not valid UTF-8"
+    end
+
     test "a buffer with a negative length or offset" do
       body = <<1::little-64, 2::little-64>>
 

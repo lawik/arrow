@@ -2,6 +2,9 @@ defmodule Arrow.Ipc.Flatbuf do
   @moduledoc false
 
   @compile {:inline,
+            wire_read_bool: 2,
+            wire_follow_uoffset: 2,
+            wire_vt_slot: 4,
             wire_read_u8: 2,
             wire_read_i8: 2,
             wire_read_u16: 2,
@@ -9,8 +12,48 @@ defmodule Arrow.Ipc.Flatbuf do
             wire_read_u32: 2,
             wire_read_i32: 2,
             wire_read_i64: 2,
-            wire_read_bool: 2,
-            wire_follow_uoffset: 2}
+            wire_charge_table: 2,
+            wire_charge: 2,
+            wire_pad_to: 2,
+            wire_put: 2,
+            wire_field: 4}
+
+  # Selectors for the per-table clauses of the merged `table__*` functions.
+  @tag_binary 1
+  @tag_binary_view 2
+  @tag_body_compression 3
+  @tag_bool 4
+  @tag_date 5
+  @tag_decimal 6
+  @tag_dictionary_batch 7
+  @tag_dictionary_encoding 8
+  @tag_duration 9
+  @tag_field 10
+  @tag_fixed_size_binary 11
+  @tag_fixed_size_list 12
+  @tag_floating_point 13
+  @tag_footer 14
+  @tag_int 15
+  @tag_interval 16
+  @tag_key_value 17
+  @tag_large_binary 18
+  @tag_large_list 19
+  @tag_large_list_view 20
+  @tag_large_utf8 21
+  @tag_list 22
+  @tag_list_view 23
+  @tag_map 24
+  @tag_message 25
+  @tag_null 26
+  @tag_record_batch 27
+  @tag_run_end_encoded 28
+  @tag_schema 29
+  @tag_struct_ 30
+  @tag_time 31
+  @tag_timestamp 32
+  @tag_union 33
+  @tag_utf8 34
+  @tag_utf8_view 35
 
   @type body_compression_method_t :: :BUFFER
 
@@ -173,24 +216,6 @@ defmodule Arrow.Ipc.Flatbuf do
   @spec precision_values() :: [precision_t()]
   def precision_values, do: [:HALF, :SINGLE, :DOUBLE]
 
-  @type sparse_matrix_compressed_axis_t :: :Row | :Column
-
-  @doc "Return the integer value of a variant."
-  @spec sparse_matrix_compressed_axis_value(sparse_matrix_compressed_axis_t()) :: integer()
-  def sparse_matrix_compressed_axis_value(:Row), do: 0
-  def sparse_matrix_compressed_axis_value(:Column), do: 1
-
-  @doc "Return the variant for an integer value, or `nil`."
-  @spec sparse_matrix_compressed_axis_from_value(integer()) ::
-          sparse_matrix_compressed_axis_t() | nil
-  def sparse_matrix_compressed_axis_from_value(0), do: :Row
-  def sparse_matrix_compressed_axis_from_value(1), do: :Column
-  def sparse_matrix_compressed_axis_from_value(_), do: nil
-
-  @doc "List all variants in declared order."
-  @spec sparse_matrix_compressed_axis_values() :: [sparse_matrix_compressed_axis_t()]
-  def sparse_matrix_compressed_axis_values, do: [:Row, :Column]
-
   @type time_unit_t :: :SECOND | :MILLISECOND | :MICROSECOND | :NANOSECOND
 
   @doc "Return the integer value of a variant."
@@ -231,122 +256,96 @@ defmodule Arrow.Ipc.Flatbuf do
 
   @type buffer_t :: %{offset: integer(), length: integer()}
 
-  @spec buffer__decode_at(binary(), non_neg_integer()) :: buffer_t()
-  defp buffer__decode_at(buf, pos) do
-    %{
-      offset: wire_read_i64(buf, pos + 0),
-      length: wire_read_i64(buf, pos + 8)
-    }
+  defp buffer__decode_vec(<<>>), do: []
+
+  defp buffer__decode_vec(<<v0::little-signed-64, v1::little-signed-64, rest::binary>>) do
+    [%{offset: v0, length: v1} | buffer__decode_vec(rest)]
   end
 
   @spec buffer__encode(buffer_t() | map()) :: binary()
   defp buffer__encode(value) do
     _ = value
 
-    <<wire_check_scalar!(Map.get(value, :offset, 0), :i64, :offset)::little-signed-64,
-      wire_check_scalar!(Map.get(value, :length, 0), :i64, :length)::little-signed-64>>
+    <<wire_check_i64(Map.get(value, :offset, 0), :offset)::little-signed-64,
+      wire_check_i64(Map.get(value, :length, 0), :length)::little-signed-64>>
   end
+
+  defp buffer__encode_vec([item | rest]), do: [buffer__encode(item) | buffer__encode_vec(rest)]
+  defp buffer__encode_vec([]), do: []
 
   @type field_node_t :: %{length: integer(), null_count: integer()}
 
-  @spec field_node__decode_at(binary(), non_neg_integer()) :: field_node_t()
-  defp field_node__decode_at(buf, pos) do
-    %{
-      length: wire_read_i64(buf, pos + 0),
-      null_count: wire_read_i64(buf, pos + 8)
-    }
+  defp field_node__decode_vec(<<>>), do: []
+
+  defp field_node__decode_vec(<<v0::little-signed-64, v1::little-signed-64, rest::binary>>) do
+    [%{length: v0, null_count: v1} | field_node__decode_vec(rest)]
   end
 
   @spec field_node__encode(field_node_t() | map()) :: binary()
   defp field_node__encode(value) do
     _ = value
 
-    <<wire_check_scalar!(Map.get(value, :length, 0), :i64, :length)::little-signed-64,
-      wire_check_scalar!(Map.get(value, :null_count, 0), :i64, :null_count)::little-signed-64>>
+    <<wire_check_i64(Map.get(value, :length, 0), :length)::little-signed-64,
+      wire_check_i64(Map.get(value, :null_count, 0), :null_count)::little-signed-64>>
   end
+
+  defp field_node__encode_vec([item | rest]),
+    do: [field_node__encode(item) | field_node__encode_vec(rest)]
+
+  defp field_node__encode_vec([]), do: []
 
   @type message_header_t ::
           nil
           | {:Schema, schema_t()}
           | {:DictionaryBatch, dictionary_batch_t()}
           | {:RecordBatch, record_batch_t()}
-          | {:Tensor, tensor_t()}
-          | {:SparseTensor, sparse_tensor_t()}
 
   @spec message_header__discriminator(atom()) :: non_neg_integer()
   defp message_header__discriminator(:NONE), do: 0
   defp message_header__discriminator(:Schema), do: 1
   defp message_header__discriminator(:DictionaryBatch), do: 2
   defp message_header__discriminator(:RecordBatch), do: 3
-  defp message_header__discriminator(:Tensor), do: 4
-  defp message_header__discriminator(:SparseTensor), do: 5
 
-  defp message_header__decode_variant(_buf, 0, _abs_pos, _depth, _budget), do: nil
+  defp message_header__decode_variant(_buf, 0, _abs_pos, _depth, budget), do: {nil, budget}
 
-  defp message_header__decode_variant(buf, 1, abs_pos, depth, budget),
-    do: {:Schema, schema__decode_at(buf, abs_pos, depth, budget)}
+  defp message_header__decode_variant(buf, 1, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_schema, buf, abs_pos, depth, budget)
+    {{:Schema, value}, budget}
+  end
 
-  defp message_header__decode_variant(buf, 2, abs_pos, depth, budget),
-    do: {:DictionaryBatch, dictionary_batch__decode_at(buf, abs_pos, depth, budget)}
+  defp message_header__decode_variant(buf, 2, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_dictionary_batch, buf, abs_pos, depth, budget)
+    {{:DictionaryBatch, value}, budget}
+  end
 
-  defp message_header__decode_variant(buf, 3, abs_pos, depth, budget),
-    do: {:RecordBatch, record_batch__decode_at(buf, abs_pos, depth, budget)}
+  defp message_header__decode_variant(buf, 3, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_record_batch, buf, abs_pos, depth, budget)
+    {{:RecordBatch, value}, budget}
+  end
 
-  defp message_header__decode_variant(buf, 4, abs_pos, depth, budget),
-    do: {:Tensor, tensor__decode_at(buf, abs_pos, depth, budget)}
+  defp message_header__decode_variant(_buf, 4, _abs_pos, _depth, _budget),
+    do: throw({:flatbuf_limit, {:excluded_union_member, :Tensor}})
 
-  defp message_header__decode_variant(buf, 5, abs_pos, depth, budget),
-    do: {:SparseTensor, sparse_tensor__decode_at(buf, abs_pos, depth, budget)}
+  defp message_header__decode_variant(_buf, 5, _abs_pos, _depth, _budget),
+    do: throw({:flatbuf_limit, {:excluded_union_member, :SparseTensor}})
 
-  defp message_header__decode_variant(_buf, disc, _abs_pos, _depth, _budget),
-    do: {:unknown_variant, disc}
+  defp message_header__decode_variant(_buf, disc, _abs_pos, _depth, budget),
+    do: {{:unknown_variant, disc}, budget}
 
   defp message_header__build_variant(b, :NONE, _value), do: {b, nil}
-  defp message_header__build_variant(b, :Schema, value), do: schema__build(b, value)
+  defp message_header__build_variant(b, :Schema, value), do: table__build(@tag_schema, b, value)
 
   defp message_header__build_variant(b, :DictionaryBatch, value),
-    do: dictionary_batch__build(b, value)
+    do: table__build(@tag_dictionary_batch, b, value)
 
-  defp message_header__build_variant(b, :RecordBatch, value), do: record_batch__build(b, value)
-  defp message_header__build_variant(b, :Tensor, value), do: tensor__build(b, value)
-  defp message_header__build_variant(b, :SparseTensor, value), do: sparse_tensor__build(b, value)
+  defp message_header__build_variant(b, :RecordBatch, value),
+    do: table__build(@tag_record_batch, b, value)
 
-  @type sparse_tensor_index_t ::
-          nil
-          | {:SparseTensorIndexCOO, sparse_tensor_index_coo_t()}
-          | {:SparseMatrixIndexCSX, sparse_matrix_index_csx_t()}
-          | {:SparseTensorIndexCSF, sparse_tensor_index_csf_t()}
+  defp message_header__build_variant(_b, :Tensor, _value),
+    do: throw({:excluded_union_member, :Tensor})
 
-  @spec sparse_tensor_index__discriminator(atom()) :: non_neg_integer()
-  defp sparse_tensor_index__discriminator(:NONE), do: 0
-  defp sparse_tensor_index__discriminator(:SparseTensorIndexCOO), do: 1
-  defp sparse_tensor_index__discriminator(:SparseMatrixIndexCSX), do: 2
-  defp sparse_tensor_index__discriminator(:SparseTensorIndexCSF), do: 3
-
-  defp sparse_tensor_index__decode_variant(_buf, 0, _abs_pos, _depth, _budget), do: nil
-
-  defp sparse_tensor_index__decode_variant(buf, 1, abs_pos, depth, budget),
-    do: {:SparseTensorIndexCOO, sparse_tensor_index_coo__decode_at(buf, abs_pos, depth, budget)}
-
-  defp sparse_tensor_index__decode_variant(buf, 2, abs_pos, depth, budget),
-    do: {:SparseMatrixIndexCSX, sparse_matrix_index_csx__decode_at(buf, abs_pos, depth, budget)}
-
-  defp sparse_tensor_index__decode_variant(buf, 3, abs_pos, depth, budget),
-    do: {:SparseTensorIndexCSF, sparse_tensor_index_csf__decode_at(buf, abs_pos, depth, budget)}
-
-  defp sparse_tensor_index__decode_variant(_buf, disc, _abs_pos, _depth, _budget),
-    do: {:unknown_variant, disc}
-
-  defp sparse_tensor_index__build_variant(b, :NONE, _value), do: {b, nil}
-
-  defp sparse_tensor_index__build_variant(b, :SparseTensorIndexCOO, value),
-    do: sparse_tensor_index_coo__build(b, value)
-
-  defp sparse_tensor_index__build_variant(b, :SparseMatrixIndexCSX, value),
-    do: sparse_matrix_index_csx__build(b, value)
-
-  defp sparse_tensor_index__build_variant(b, :SparseTensorIndexCSF, value),
-    do: sparse_tensor_index_csf__build(b, value)
+  defp message_header__build_variant(_b, :SparseTensor, _value),
+    do: throw({:excluded_union_member, :SparseTensor})
 
   @type type_t ::
           nil
@@ -406,261 +405,194 @@ defmodule Arrow.Ipc.Flatbuf do
   defp type__discriminator(:ListView), do: 25
   defp type__discriminator(:LargeListView), do: 26
 
-  defp type__decode_variant(_buf, 0, _abs_pos, _depth, _budget), do: nil
+  defp type__decode_variant(_buf, 0, _abs_pos, _depth, budget), do: {nil, budget}
 
-  defp type__decode_variant(buf, 1, abs_pos, depth, budget),
-    do: {:Null, null__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 1, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_null, buf, abs_pos, depth, budget)
+    {{:Null, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 2, abs_pos, depth, budget),
-    do: {:Int, int__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 2, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_int, buf, abs_pos, depth, budget)
+    {{:Int, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 3, abs_pos, depth, budget),
-    do: {:FloatingPoint, floating_point__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 3, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_floating_point, buf, abs_pos, depth, budget)
+    {{:FloatingPoint, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 4, abs_pos, depth, budget),
-    do: {:Binary, binary__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 4, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_binary, buf, abs_pos, depth, budget)
+    {{:Binary, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 5, abs_pos, depth, budget),
-    do: {:Utf8, utf8__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 5, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_utf8, buf, abs_pos, depth, budget)
+    {{:Utf8, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 6, abs_pos, depth, budget),
-    do: {:Bool, bool__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 6, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_bool, buf, abs_pos, depth, budget)
+    {{:Bool, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 7, abs_pos, depth, budget),
-    do: {:Decimal, decimal__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 7, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_decimal, buf, abs_pos, depth, budget)
+    {{:Decimal, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 8, abs_pos, depth, budget),
-    do: {:Date, date__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 8, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_date, buf, abs_pos, depth, budget)
+    {{:Date, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 9, abs_pos, depth, budget),
-    do: {:Time, time__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 9, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_time, buf, abs_pos, depth, budget)
+    {{:Time, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 10, abs_pos, depth, budget),
-    do: {:Timestamp, timestamp__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 10, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_timestamp, buf, abs_pos, depth, budget)
+    {{:Timestamp, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 11, abs_pos, depth, budget),
-    do: {:Interval, interval__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 11, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_interval, buf, abs_pos, depth, budget)
+    {{:Interval, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 12, abs_pos, depth, budget),
-    do: {:List, list__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 12, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_list, buf, abs_pos, depth, budget)
+    {{:List, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 13, abs_pos, depth, budget),
-    do: {:Struct_, struct___decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 13, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_struct_, buf, abs_pos, depth, budget)
+    {{:Struct_, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 14, abs_pos, depth, budget),
-    do: {:Union, union__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 14, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_union, buf, abs_pos, depth, budget)
+    {{:Union, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 15, abs_pos, depth, budget),
-    do: {:FixedSizeBinary, fixed_size_binary__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 15, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_fixed_size_binary, buf, abs_pos, depth, budget)
+    {{:FixedSizeBinary, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 16, abs_pos, depth, budget),
-    do: {:FixedSizeList, fixed_size_list__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 16, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_fixed_size_list, buf, abs_pos, depth, budget)
+    {{:FixedSizeList, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 17, abs_pos, depth, budget),
-    do: {:Map, map__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 17, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_map, buf, abs_pos, depth, budget)
+    {{:Map, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 18, abs_pos, depth, budget),
-    do: {:Duration, duration__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 18, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_duration, buf, abs_pos, depth, budget)
+    {{:Duration, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 19, abs_pos, depth, budget),
-    do: {:LargeBinary, large_binary__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 19, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_large_binary, buf, abs_pos, depth, budget)
+    {{:LargeBinary, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 20, abs_pos, depth, budget),
-    do: {:LargeUtf8, large_utf8__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 20, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_large_utf8, buf, abs_pos, depth, budget)
+    {{:LargeUtf8, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 21, abs_pos, depth, budget),
-    do: {:LargeList, large_list__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 21, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_large_list, buf, abs_pos, depth, budget)
+    {{:LargeList, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 22, abs_pos, depth, budget),
-    do: {:RunEndEncoded, run_end_encoded__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 22, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_run_end_encoded, buf, abs_pos, depth, budget)
+    {{:RunEndEncoded, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 23, abs_pos, depth, budget),
-    do: {:BinaryView, binary_view__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 23, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_binary_view, buf, abs_pos, depth, budget)
+    {{:BinaryView, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 24, abs_pos, depth, budget),
-    do: {:Utf8View, utf8_view__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 24, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_utf8_view, buf, abs_pos, depth, budget)
+    {{:Utf8View, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 25, abs_pos, depth, budget),
-    do: {:ListView, list_view__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 25, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_list_view, buf, abs_pos, depth, budget)
+    {{:ListView, value}, budget}
+  end
 
-  defp type__decode_variant(buf, 26, abs_pos, depth, budget),
-    do: {:LargeListView, large_list_view__decode_at(buf, abs_pos, depth, budget)}
+  defp type__decode_variant(buf, 26, abs_pos, depth, budget) do
+    {value, budget} = table__decode_at(@tag_large_list_view, buf, abs_pos, depth, budget)
+    {{:LargeListView, value}, budget}
+  end
 
-  defp type__decode_variant(_buf, disc, _abs_pos, _depth, _budget), do: {:unknown_variant, disc}
+  defp type__decode_variant(_buf, disc, _abs_pos, _depth, budget),
+    do: {{:unknown_variant, disc}, budget}
 
   defp type__build_variant(b, :NONE, _value), do: {b, nil}
-  defp type__build_variant(b, :Null, value), do: null__build(b, value)
-  defp type__build_variant(b, :Int, value), do: int__build(b, value)
-  defp type__build_variant(b, :FloatingPoint, value), do: floating_point__build(b, value)
-  defp type__build_variant(b, :Binary, value), do: binary__build(b, value)
-  defp type__build_variant(b, :Utf8, value), do: utf8__build(b, value)
-  defp type__build_variant(b, :Bool, value), do: bool__build(b, value)
-  defp type__build_variant(b, :Decimal, value), do: decimal__build(b, value)
-  defp type__build_variant(b, :Date, value), do: date__build(b, value)
-  defp type__build_variant(b, :Time, value), do: time__build(b, value)
-  defp type__build_variant(b, :Timestamp, value), do: timestamp__build(b, value)
-  defp type__build_variant(b, :Interval, value), do: interval__build(b, value)
-  defp type__build_variant(b, :List, value), do: list__build(b, value)
-  defp type__build_variant(b, :Struct_, value), do: struct___build(b, value)
-  defp type__build_variant(b, :Union, value), do: union__build(b, value)
-  defp type__build_variant(b, :FixedSizeBinary, value), do: fixed_size_binary__build(b, value)
-  defp type__build_variant(b, :FixedSizeList, value), do: fixed_size_list__build(b, value)
-  defp type__build_variant(b, :Map, value), do: map__build(b, value)
-  defp type__build_variant(b, :Duration, value), do: duration__build(b, value)
-  defp type__build_variant(b, :LargeBinary, value), do: large_binary__build(b, value)
-  defp type__build_variant(b, :LargeUtf8, value), do: large_utf8__build(b, value)
-  defp type__build_variant(b, :LargeList, value), do: large_list__build(b, value)
-  defp type__build_variant(b, :RunEndEncoded, value), do: run_end_encoded__build(b, value)
-  defp type__build_variant(b, :BinaryView, value), do: binary_view__build(b, value)
-  defp type__build_variant(b, :Utf8View, value), do: utf8_view__build(b, value)
-  defp type__build_variant(b, :ListView, value), do: list_view__build(b, value)
-  defp type__build_variant(b, :LargeListView, value), do: large_list_view__build(b, value)
+  defp type__build_variant(b, :Null, value), do: table__build(@tag_null, b, value)
+  defp type__build_variant(b, :Int, value), do: table__build(@tag_int, b, value)
+
+  defp type__build_variant(b, :FloatingPoint, value),
+    do: table__build(@tag_floating_point, b, value)
+
+  defp type__build_variant(b, :Binary, value), do: table__build(@tag_binary, b, value)
+  defp type__build_variant(b, :Utf8, value), do: table__build(@tag_utf8, b, value)
+  defp type__build_variant(b, :Bool, value), do: table__build(@tag_bool, b, value)
+  defp type__build_variant(b, :Decimal, value), do: table__build(@tag_decimal, b, value)
+  defp type__build_variant(b, :Date, value), do: table__build(@tag_date, b, value)
+  defp type__build_variant(b, :Time, value), do: table__build(@tag_time, b, value)
+  defp type__build_variant(b, :Timestamp, value), do: table__build(@tag_timestamp, b, value)
+  defp type__build_variant(b, :Interval, value), do: table__build(@tag_interval, b, value)
+  defp type__build_variant(b, :List, value), do: table__build(@tag_list, b, value)
+  defp type__build_variant(b, :Struct_, value), do: table__build(@tag_struct_, b, value)
+  defp type__build_variant(b, :Union, value), do: table__build(@tag_union, b, value)
+
+  defp type__build_variant(b, :FixedSizeBinary, value),
+    do: table__build(@tag_fixed_size_binary, b, value)
+
+  defp type__build_variant(b, :FixedSizeList, value),
+    do: table__build(@tag_fixed_size_list, b, value)
+
+  defp type__build_variant(b, :Map, value), do: table__build(@tag_map, b, value)
+  defp type__build_variant(b, :Duration, value), do: table__build(@tag_duration, b, value)
+  defp type__build_variant(b, :LargeBinary, value), do: table__build(@tag_large_binary, b, value)
+  defp type__build_variant(b, :LargeUtf8, value), do: table__build(@tag_large_utf8, b, value)
+  defp type__build_variant(b, :LargeList, value), do: table__build(@tag_large_list, b, value)
+
+  defp type__build_variant(b, :RunEndEncoded, value),
+    do: table__build(@tag_run_end_encoded, b, value)
+
+  defp type__build_variant(b, :BinaryView, value), do: table__build(@tag_binary_view, b, value)
+  defp type__build_variant(b, :Utf8View, value), do: table__build(@tag_utf8_view, b, value)
+  defp type__build_variant(b, :ListView, value), do: table__build(@tag_list_view, b, value)
+
+  defp type__build_variant(b, :LargeListView, value),
+    do: table__build(@tag_large_list_view, b, value)
 
   @type binary_t :: %{}
 
-  defp binary__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp binary__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
-
   @type binary_view_t :: %{}
-
-  defp binary_view__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp binary_view__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
 
   @type body_compression_t :: %{
           codec: compression_type_t() | nil,
           method: body_compression_method_t() | nil
         }
 
-  defp body_compression__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      codec: body_compression__decode_field_codec(buf, pos),
-      method: body_compression__decode_field_method(buf, pos)
-    }
-  end
-
-  defp body_compression__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :method, :BUFFER) do
-        nil ->
-          throw({:invalid_scalar, :method, :i8, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            6,
-            wire_check_scalar!(body_compression_method_value(v), :i8, :method),
-            0,
-            &wire_push_i8/2
-          )
-      end
-
-    b =
-      case Map.get(value, :codec, :LZ4_FRAME) do
-        nil ->
-          throw({:invalid_scalar, :codec, :i8, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(compression_type_value(v), :i8, :codec),
-            0,
-            &wire_push_i8/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp body_compression__decode_field_codec(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :LZ4_FRAME
-      o -> compression_type_from_value(wire_read_i8(buf, pos + o))
-    end
-  end
-
-  defp body_compression__decode_field_method(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> :BUFFER
-      o -> body_compression_method_from_value(wire_read_i8(buf, pos + o))
-    end
-  end
-
   @type bool_t :: %{}
 
-  defp bool__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp bool__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
-
   @type date_t :: %{unit: date_unit_t() | nil}
-
-  defp date__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      unit: date__decode_field_unit(buf, pos)
-    }
-  end
-
-  defp date__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :unit, :MILLISECOND) do
-        nil ->
-          throw({:invalid_scalar, :unit, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(date_unit_value(v), :i16, :unit),
-            1,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp date__decode_field_unit(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :MILLISECOND
-      o -> date_unit_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
 
   @type decimal_t :: %{
           precision: integer() | nil,
@@ -668,141 +600,11 @@ defmodule Arrow.Ipc.Flatbuf do
           bitWidth: integer() | nil
         }
 
-  defp decimal__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      precision: decimal__decode_field_precision(buf, pos),
-      scale: decimal__decode_field_scale(buf, pos),
-      bitWidth: decimal__decode_field_bitWidth(buf, pos)
-    }
-  end
-
-  defp decimal__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        8,
-        wire_check_scalar!(Map.get(value, :bitWidth, 128), :i32, :bitWidth),
-        128,
-        &wire_push_i32/2
-      )
-
-    b =
-      wire_add_field_scalar(
-        b,
-        6,
-        wire_check_scalar!(Map.get(value, :scale, 0), :i32, :scale),
-        0,
-        &wire_push_i32/2
-      )
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :precision, 0), :i32, :precision),
-        0,
-        &wire_push_i32/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp decimal__decode_field_precision(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> 0
-      o -> wire_read_i32(buf, pos + o)
-    end
-  end
-
-  defp decimal__decode_field_scale(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> 0
-      o -> wire_read_i32(buf, pos + o)
-    end
-  end
-
-  defp decimal__decode_field_bitWidth(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 -> 128
-      o -> wire_read_i32(buf, pos + o)
-    end
-  end
-
   @type dictionary_batch_t :: %{
           id: integer() | nil,
           data: record_batch_t() | nil,
           isDelta: boolean()
         }
-
-  defp dictionary_batch__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      id: dictionary_batch__decode_field_id(buf, pos),
-      data: dictionary_batch__decode_field_data(buf, pos, depth - 1, budget),
-      isDelta: dictionary_batch__decode_field_isDelta(buf, pos)
-    }
-  end
-
-  defp dictionary_batch__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_data} =
-      case Map.get(value, :data) do
-        nil -> {b, nil}
-        v -> record_batch__build(b, v)
-      end
-
-    b = wire_start_table(b)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        8,
-        wire_check_scalar!(Map.get(value, :isDelta, false), :bool, :isDelta),
-        false,
-        &wire_push_bool/2
-      )
-
-    b = wire_add_field_offset(b, 6, addr_data)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :id, 0), :i64, :id),
-        0,
-        &wire_push_i64/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp dictionary_batch__decode_field_id(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> 0
-      o -> wire_read_i64(buf, pos + o)
-    end
-  end
-
-  defp dictionary_batch__decode_field_data(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> nil
-      o -> record_batch__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp dictionary_batch__decode_field_isDelta(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 -> false
-      o -> wire_read_bool(buf, pos + o)
-    end
-  end
 
   @type dictionary_encoding_t :: %{
           id: integer() | nil,
@@ -811,132 +613,7 @@ defmodule Arrow.Ipc.Flatbuf do
           dictionaryKind: dictionary_kind_t() | nil
         }
 
-  defp dictionary_encoding__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      id: dictionary_encoding__decode_field_id(buf, pos),
-      indexType: dictionary_encoding__decode_field_indexType(buf, pos, depth - 1, budget),
-      isOrdered: dictionary_encoding__decode_field_isOrdered(buf, pos),
-      dictionaryKind: dictionary_encoding__decode_field_dictionaryKind(buf, pos)
-    }
-  end
-
-  defp dictionary_encoding__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_indexType} =
-      case Map.get(value, :indexType) do
-        nil -> {b, nil}
-        v -> int__build(b, v)
-      end
-
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :dictionaryKind, :DenseArray) do
-        nil ->
-          throw({:invalid_scalar, :dictionaryKind, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            10,
-            wire_check_scalar!(dictionary_kind_value(v), :i16, :dictionaryKind),
-            0,
-            &wire_push_i16/2
-          )
-      end
-
-    b =
-      wire_add_field_scalar(
-        b,
-        8,
-        wire_check_scalar!(Map.get(value, :isOrdered, false), :bool, :isOrdered),
-        false,
-        &wire_push_bool/2
-      )
-
-    b = wire_add_field_offset(b, 6, addr_indexType)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :id, 0), :i64, :id),
-        0,
-        &wire_push_i64/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp dictionary_encoding__decode_field_id(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> 0
-      o -> wire_read_i64(buf, pos + o)
-    end
-  end
-
-  defp dictionary_encoding__decode_field_indexType(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> nil
-      o -> int__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp dictionary_encoding__decode_field_isOrdered(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 -> false
-      o -> wire_read_bool(buf, pos + o)
-    end
-  end
-
-  defp dictionary_encoding__decode_field_dictionaryKind(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 -> :DenseArray
-      o -> dictionary_kind_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
-
   @type duration_t :: %{unit: time_unit_t() | nil}
-
-  defp duration__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      unit: duration__decode_field_unit(buf, pos)
-    }
-  end
-
-  defp duration__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :unit, :MILLISECOND) do
-        nil ->
-          throw({:invalid_scalar, :unit, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(time_unit_value(v), :i16, :unit),
-            1,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp duration__decode_field_unit(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :MILLISECOND
-      o -> time_unit_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
 
   @type field_t :: %{
           name: String.t() | nil,
@@ -947,545 +624,31 @@ defmodule Arrow.Ipc.Flatbuf do
           custom_metadata: [key_value_t() | nil]
         }
 
-  defp field__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      name: field__decode_field_name(buf, pos),
-      nullable: field__decode_field_nullable(buf, pos),
-      type: field__decode_field_type(buf, pos, depth - 1, budget),
-      dictionary: field__decode_field_dictionary(buf, pos, depth - 1, budget),
-      children: field__decode_field_children(buf, pos, depth - 1, budget),
-      custom_metadata: field__decode_field_custom_metadata(buf, pos, depth - 1, budget)
-    }
-  end
-
-  defp field__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_name} =
-      case Map.get(value, :name) do
-        nil -> {b, nil}
-        s when is_binary(s) -> wire_create_string(b, s)
-      end
-
-    {b, disc_type, addr_type} =
-      case Map.get(value, :type) do
-        nil ->
-          {b, 0, nil}
-
-        {variant_atom, variant_value} ->
-          {b2, addr} = type__build_variant(b, variant_atom, variant_value)
-          {b2, type__discriminator(variant_atom), addr}
-      end
-
-    {b, addr_dictionary} =
-      case Map.get(value, :dictionary) do
-        nil -> {b, nil}
-        v -> dictionary_encoding__build(b, v)
-      end
-
-    {b, addr_children} =
-      case Map.get(value, :children) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = list
-
-          {addrs, b} =
-            Enum.map_reduce(list, b, fn item, acc ->
-              {acc2, a} = field__build(acc, item)
-              {a, acc2}
-            end)
-
-          wire_create_offset_vector(b, addrs)
-      end
-
-    {b, addr_custom_metadata} =
-      case Map.get(value, :custom_metadata) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = list
-
-          {addrs, b} =
-            Enum.map_reduce(list, b, fn item, acc ->
-              {acc2, a} = key_value__build(acc, item)
-              {a, acc2}
-            end)
-
-          wire_create_offset_vector(b, addrs)
-      end
-
-    b = wire_start_table(b)
-    b = wire_add_field_offset(b, 16, addr_custom_metadata)
-    b = wire_add_field_offset(b, 14, addr_children)
-    b = wire_add_field_offset(b, 12, addr_dictionary)
-    b = wire_add_field_offset(b, 10, addr_type)
-    b = wire_add_field_scalar(b, 8, disc_type, 0, &wire_push_u8/2)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        6,
-        wire_check_scalar!(Map.get(value, :nullable, false), :bool, :nullable),
-        false,
-        &wire_push_bool/2
-      )
-
-    b = wire_add_field_offset(b, 4, addr_name)
-    wire_end_table(b)
-  end
-
-  defp field__decode_field_name(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> nil
-      o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
-    end
-  end
-
-  defp field__decode_field_nullable(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> false
-      o -> wire_read_bool(buf, pos + o)
-    end
-  end
-
-  defp field__decode_field_type(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 ->
-        nil
-
-      type_o ->
-        case wire_read_vtable_field(buf, pos, 10) do
-          0 ->
-            nil
-
-          value_o ->
-            disc = wire_read_u8(buf, pos + type_o)
-            abs_pos = wire_follow_uoffset(buf, pos + value_o)
-            type__decode_variant(buf, disc, abs_pos, depth, budget)
-        end
-    end
-  end
-
-  defp field__decode_field_dictionary(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 12) do
-      0 -> nil
-      o -> dictionary_encoding__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp field__decode_field_children(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 14) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            field__decode_at(
-              buf,
-              wire_follow_uoffset(buf, wire_vector_elem_pos(abs, i, 4)),
-              depth,
-              budget
-            )
-          end
-        end
-    end
-  end
-
-  defp field__decode_field_custom_metadata(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 16) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            key_value__decode_at(
-              buf,
-              wire_follow_uoffset(buf, wire_vector_elem_pos(abs, i, 4)),
-              depth,
-              budget
-            )
-          end
-        end
-    end
-  end
-
   @type fixed_size_binary_t :: %{byteWidth: integer() | nil}
-
-  defp fixed_size_binary__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      byteWidth: fixed_size_binary__decode_field_byteWidth(buf, pos)
-    }
-  end
-
-  defp fixed_size_binary__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :byteWidth, 0), :i32, :byteWidth),
-        0,
-        &wire_push_i32/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp fixed_size_binary__decode_field_byteWidth(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> 0
-      o -> wire_read_i32(buf, pos + o)
-    end
-  end
 
   @type fixed_size_list_t :: %{listSize: integer() | nil}
 
-  defp fixed_size_list__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      listSize: fixed_size_list__decode_field_listSize(buf, pos)
-    }
-  end
-
-  defp fixed_size_list__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :listSize, 0), :i32, :listSize),
-        0,
-        &wire_push_i32/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp fixed_size_list__decode_field_listSize(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> 0
-      o -> wire_read_i32(buf, pos + o)
-    end
-  end
-
   @type floating_point_t :: %{precision: precision_t() | nil}
-
-  defp floating_point__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      precision: floating_point__decode_field_precision(buf, pos)
-    }
-  end
-
-  defp floating_point__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :precision, :HALF) do
-        nil ->
-          throw({:invalid_scalar, :precision, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(precision_value(v), :i16, :precision),
-            0,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp floating_point__decode_field_precision(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :HALF
-      o -> precision_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
 
   @type int_t :: %{bitWidth: integer() | nil, is_signed: boolean()}
 
-  defp int__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      bitWidth: int__decode_field_bitWidth(buf, pos),
-      is_signed: int__decode_field_is_signed(buf, pos)
-    }
-  end
-
-  defp int__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        6,
-        wire_check_scalar!(Map.get(value, :is_signed, false), :bool, :is_signed),
-        false,
-        &wire_push_bool/2
-      )
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :bitWidth, 0), :i32, :bitWidth),
-        0,
-        &wire_push_i32/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp int__decode_field_bitWidth(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> 0
-      o -> wire_read_i32(buf, pos + o)
-    end
-  end
-
-  defp int__decode_field_is_signed(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> false
-      o -> wire_read_bool(buf, pos + o)
-    end
-  end
-
   @type interval_t :: %{unit: interval_unit_t() | nil}
-
-  defp interval__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      unit: interval__decode_field_unit(buf, pos)
-    }
-  end
-
-  defp interval__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :unit, :YEAR_MONTH) do
-        nil ->
-          throw({:invalid_scalar, :unit, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(interval_unit_value(v), :i16, :unit),
-            0,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp interval__decode_field_unit(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :YEAR_MONTH
-      o -> interval_unit_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
 
   @type key_value_t :: %{key: String.t() | nil, value: String.t() | nil}
 
-  defp key_value__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      key: key_value__decode_field_key(buf, pos),
-      value: key_value__decode_field_value(buf, pos)
-    }
-  end
-
-  defp key_value__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_key} =
-      case Map.get(value, :key) do
-        nil -> {b, nil}
-        s when is_binary(s) -> wire_create_string(b, s)
-      end
-
-    {b, addr_value} =
-      case Map.get(value, :value) do
-        nil -> {b, nil}
-        s when is_binary(s) -> wire_create_string(b, s)
-      end
-
-    b = wire_start_table(b)
-    b = wire_add_field_offset(b, 6, addr_value)
-    b = wire_add_field_offset(b, 4, addr_key)
-    wire_end_table(b)
-  end
-
-  defp key_value__decode_field_key(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> nil
-      o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
-    end
-  end
-
-  defp key_value__decode_field_value(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> nil
-      o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
-    end
-  end
-
   @type large_binary_t :: %{}
-
-  defp large_binary__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp large_binary__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
 
   @type large_list_t :: %{}
 
-  defp large_list__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp large_list__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
-
   @type large_list_view_t :: %{}
-
-  defp large_list_view__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp large_list_view__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
 
   @type large_utf8_t :: %{}
 
-  defp large_utf8__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp large_utf8__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
-
   @type list_t :: %{}
-
-  defp list__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp list__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
 
   @type list_view_t :: %{}
 
-  defp list_view__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp list_view__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
-
   @type map_t :: %{keysSorted: boolean()}
-
-  defp map__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      keysSorted: map__decode_field_keysSorted(buf, pos)
-    }
-  end
-
-  defp map__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :keysSorted, false), :bool, :keysSorted),
-        false,
-        &wire_push_bool/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp map__decode_field_keysSorted(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> false
-      o -> wire_read_bool(buf, pos + o)
-    end
-  end
 
   @type message_t :: %{
           version: metadata_version_t() | nil,
@@ -1518,10 +681,13 @@ defmodule Arrow.Ipc.Flatbuf do
   """
   @spec decode_message(binary(), keyword()) :: {:ok, message_t()} | {:error, term()}
   def decode_message(buf, opts \\ []) when is_binary(buf) and is_list(opts) do
-    {depth, budget} = wire_limits(buf, opts)
+    {depth, budget} = wire_decode_limits(buf, opts)
 
     try do
-      {:ok, message__decode_at(buf, wire_root_table_pos(buf), depth, budget)}
+      {value, _budget} =
+        table__decode_at(@tag_message, buf, wire_root_table_pos(buf), depth, budget)
+
+      {:ok, value}
     rescue
       e in [MatchError, ArgumentError, FunctionClauseError] ->
         {:error, {:malformed_buffer, e}}
@@ -1573,6 +739,7 @@ defmodule Arrow.Ipc.Flatbuf do
       {:flatbuf_required, _} = err -> {:error, err}
       {:scalar_out_of_range, _, _, _} = err -> {:error, err}
       {:invalid_scalar, _, _, _} = err -> {:error, err}
+      {:excluded_union_member, _} = err -> {:error, err}
     end
   end
 
@@ -1591,18 +758,8 @@ defmodule Arrow.Ipc.Flatbuf do
       {:flatbuf_required, _} = err -> {:error, err}
       {:scalar_out_of_range, _, _, _} = err -> {:error, err}
       {:invalid_scalar, _, _, _} = err -> {:error, err}
+      {:excluded_union_member, _} = err -> {:error, err}
     end
-  end
-
-  defp message__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      version: message__decode_field_version(buf, pos),
-      header: message__decode_field_header(buf, pos, depth - 1, budget),
-      bodyLength: message__decode_field_bodyLength(buf, pos),
-      custom_metadata: message__decode_field_custom_metadata(buf, pos, depth - 1, budget)
-    }
   end
 
   @doc "Build this table inside an existing builder. Returns `{builder, addr}`."
@@ -1626,120 +783,26 @@ defmodule Arrow.Ipc.Flatbuf do
 
         list when is_list(list) ->
           list = list
-
-          {addrs, b} =
-            Enum.map_reduce(list, b, fn item, acc ->
-              {acc2, a} = key_value__build(acc, item)
-              {a, acc2}
-            end)
-
-          wire_create_offset_vector(b, addrs)
+          {b, addrs} = table__build_vec(@tag_key_value, b, list, [])
+          wire_offset_vector(b, addrs)
       end
 
     b = wire_start_table(b)
     b = wire_add_field_offset(b, 12, addr_custom_metadata)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        10,
-        wire_check_scalar!(Map.get(value, :bodyLength, 0), :i64, :bodyLength),
-        0,
-        &wire_push_i64/2
-      )
-
+    b = wire_add_i64(b, 10, wire_check_i64(Map.get(value, :bodyLength, 0), :bodyLength), 0)
     b = wire_add_field_offset(b, 8, addr_header)
-    b = wire_add_field_scalar(b, 6, disc_header, 0, &wire_push_u8/2)
+    b = wire_add_u8(b, 6, disc_header, 0)
 
     b =
       case Map.get(value, :version, :V1) do
-        nil ->
-          throw({:invalid_scalar, :version, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(metadata_version_value(v), :i16, :version),
-            0,
-            &wire_push_i16/2
-          )
+        nil -> throw({:invalid_scalar, :version, :i16, nil})
+        v -> wire_add_i16(b, 4, metadata_version_value(v), 0)
       end
 
     wire_end_table(b)
   end
 
-  defp message__decode_field_version(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :V1
-      o -> metadata_version_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
-
-  defp message__decode_field_header(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 ->
-        nil
-
-      type_o ->
-        case wire_read_vtable_field(buf, pos, 8) do
-          0 ->
-            nil
-
-          value_o ->
-            disc = wire_read_u8(buf, pos + type_o)
-            abs_pos = wire_follow_uoffset(buf, pos + value_o)
-            message_header__decode_variant(buf, disc, abs_pos, depth, budget)
-        end
-    end
-  end
-
-  defp message__decode_field_bodyLength(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 -> 0
-      o -> wire_read_i64(buf, pos + o)
-    end
-  end
-
-  defp message__decode_field_custom_metadata(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 12) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            key_value__decode_at(
-              buf,
-              wire_follow_uoffset(buf, wire_vector_elem_pos(abs, i, 4)),
-              depth,
-              budget
-            )
-          end
-        end
-    end
-  end
-
   @type null_t :: %{}
-
-  defp null__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp null__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
 
   @type record_batch_t :: %{
           length: integer() | nil,
@@ -1749,188 +812,7 @@ defmodule Arrow.Ipc.Flatbuf do
           variadicBufferCounts: [integer() | nil]
         }
 
-  defp record_batch__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      length: record_batch__decode_field_length(buf, pos),
-      nodes: record_batch__decode_field_nodes(buf, pos, depth - 1, budget),
-      buffers: record_batch__decode_field_buffers(buf, pos, depth - 1, budget),
-      compression: record_batch__decode_field_compression(buf, pos, depth - 1, budget),
-      variadicBufferCounts:
-        record_batch__decode_field_variadicBufferCounts(buf, pos, depth - 1, budget)
-    }
-  end
-
-  defp record_batch__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_nodes} =
-      case Map.get(value, :nodes) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          count = length(list)
-          b1 = wire_start_vector(b, count, 16, 8)
-
-          b2 =
-            list
-            |> Enum.reverse()
-            |> Enum.reduce(b1, fn item, acc ->
-              acc = wire_align(acc, 8)
-              bin = field_node__encode(item)
-              %{acc | bytes: [bin | acc.bytes], size: acc.size + byte_size(bin)}
-            end)
-
-          wire_end_vector(b2, count)
-      end
-
-    {b, addr_buffers} =
-      case Map.get(value, :buffers) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          count = length(list)
-          b1 = wire_start_vector(b, count, 16, 8)
-
-          b2 =
-            list
-            |> Enum.reverse()
-            |> Enum.reduce(b1, fn item, acc ->
-              acc = wire_align(acc, 8)
-              bin = buffer__encode(item)
-              %{acc | bytes: [bin | acc.bytes], size: acc.size + byte_size(bin)}
-            end)
-
-          wire_end_vector(b2, count)
-      end
-
-    {b, addr_compression} =
-      case Map.get(value, :compression) do
-        nil -> {b, nil}
-        v -> body_compression__build(b, v)
-      end
-
-    {b, addr_variadicBufferCounts} =
-      case Map.get(value, :variadicBufferCounts) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = Enum.map(list, &wire_check_scalar!(&1, :i64, :variadicBufferCounts))
-          wire_create_scalar_vector(b, list, 8, 8, &wire_push_i64/2)
-      end
-
-    b = wire_start_table(b)
-    b = wire_add_field_offset(b, 12, addr_variadicBufferCounts)
-    b = wire_add_field_offset(b, 10, addr_compression)
-    b = wire_add_field_offset(b, 8, addr_buffers)
-    b = wire_add_field_offset(b, 6, addr_nodes)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :length, 0), :i64, :length),
-        0,
-        &wire_push_i64/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp record_batch__decode_field_length(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> 0
-      o -> wire_read_i64(buf, pos + o)
-    end
-  end
-
-  defp record_batch__decode_field_nodes(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 16)
-
-          for i <- 0..(count - 1) do
-            field_node__decode_at(buf, wire_vector_elem_pos(abs, i, 16))
-          end
-        end
-    end
-  end
-
-  defp record_batch__decode_field_buffers(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 16)
-
-          for i <- 0..(count - 1) do
-            buffer__decode_at(buf, wire_vector_elem_pos(abs, i, 16))
-          end
-        end
-    end
-  end
-
-  defp record_batch__decode_field_compression(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 -> nil
-      o -> body_compression__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp record_batch__decode_field_variadicBufferCounts(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 12) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 8)
-
-          for i <- 0..(count - 1) do
-            wire_read_i64(buf, wire_vector_elem_pos(abs, i, 8))
-          end
-        end
-    end
-  end
-
   @type run_end_encoded_t :: %{}
-
-  defp run_end_encoded__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp run_end_encoded__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
 
   @type schema_t :: %{
           endianness: endianness_t() | nil,
@@ -1939,1189 +821,40 @@ defmodule Arrow.Ipc.Flatbuf do
           features: [feature_t() | nil]
         }
 
-  defp schema__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      endianness: schema__decode_field_endianness(buf, pos),
-      fields: schema__decode_field_fields(buf, pos, depth - 1, budget),
-      custom_metadata: schema__decode_field_custom_metadata(buf, pos, depth - 1, budget),
-      features: schema__decode_field_features(buf, pos, depth - 1, budget)
-    }
-  end
-
-  defp schema__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_fields} =
-      case Map.get(value, :fields) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = list
-
-          {addrs, b} =
-            Enum.map_reduce(list, b, fn item, acc ->
-              {acc2, a} = field__build(acc, item)
-              {a, acc2}
-            end)
-
-          wire_create_offset_vector(b, addrs)
-      end
-
-    {b, addr_custom_metadata} =
-      case Map.get(value, :custom_metadata) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = list
-
-          {addrs, b} =
-            Enum.map_reduce(list, b, fn item, acc ->
-              {acc2, a} = key_value__build(acc, item)
-              {a, acc2}
-            end)
-
-          wire_create_offset_vector(b, addrs)
-      end
-
-    {b, addr_features} =
-      case Map.get(value, :features) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          ints =
-            Enum.map(list, &wire_check_scalar!(feature_value(&1), :i64, :features))
-
-          wire_create_scalar_vector(b, ints, 8, 8, &wire_push_i64/2)
-      end
-
-    b = wire_start_table(b)
-    b = wire_add_field_offset(b, 10, addr_features)
-    b = wire_add_field_offset(b, 8, addr_custom_metadata)
-    b = wire_add_field_offset(b, 6, addr_fields)
-
-    b =
-      case Map.get(value, :endianness, :Little) do
-        nil ->
-          throw({:invalid_scalar, :endianness, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(endianness_value(v), :i16, :endianness),
-            0,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp schema__decode_field_endianness(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :Little
-      o -> endianness_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
-
-  defp schema__decode_field_fields(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            field__decode_at(
-              buf,
-              wire_follow_uoffset(buf, wire_vector_elem_pos(abs, i, 4)),
-              depth,
-              budget
-            )
-          end
-        end
-    end
-  end
-
-  defp schema__decode_field_custom_metadata(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            key_value__decode_at(
-              buf,
-              wire_follow_uoffset(buf, wire_vector_elem_pos(abs, i, 4)),
-              depth,
-              budget
-            )
-          end
-        end
-    end
-  end
-
-  defp schema__decode_field_features(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 8)
-
-          for i <- 0..(count - 1) do
-            feature_from_value(wire_read_i64(buf, wire_vector_elem_pos(abs, i, 8)))
-          end
-        end
-    end
-  end
-
-  @type sparse_matrix_index_csx_t :: %{
-          compressedAxis: sparse_matrix_compressed_axis_t() | nil,
-          indptrType: int_t() | nil,
-          indptrBuffer: buffer_t() | nil,
-          indicesType: int_t() | nil,
-          indicesBuffer: buffer_t() | nil
-        }
-
-  defp sparse_matrix_index_csx__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      compressedAxis: sparse_matrix_index_csx__decode_field_compressedAxis(buf, pos),
-      indptrType: sparse_matrix_index_csx__decode_field_indptrType(buf, pos, depth - 1, budget),
-      indptrBuffer: sparse_matrix_index_csx__decode_field_indptrBuffer(buf, pos),
-      indicesType: sparse_matrix_index_csx__decode_field_indicesType(buf, pos, depth - 1, budget),
-      indicesBuffer: sparse_matrix_index_csx__decode_field_indicesBuffer(buf, pos)
-    }
-  end
-
-  defp sparse_matrix_index_csx__build(builder, value) when is_map(value) do
-    Enum.each([:indptrType, :indptrBuffer, :indicesType, :indicesBuffer], fn name ->
-      case Map.get(value, name) do
-        nil -> throw({:flatbuf_required, name})
-        _ -> :ok
-      end
-    end)
-
-    b = builder
-
-    {b, addr_indptrType} =
-      case Map.get(value, :indptrType) do
-        nil -> {b, nil}
-        v -> int__build(b, v)
-      end
-
-    {b, addr_indicesType} =
-      case Map.get(value, :indicesType) do
-        nil -> {b, nil}
-        v -> int__build(b, v)
-      end
-
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :indicesBuffer) do
-        nil -> b
-        v -> wire_add_field_struct(b, 12, buffer__encode(v), 8)
-      end
-
-    b = wire_add_field_offset(b, 10, addr_indicesType)
-
-    b =
-      case Map.get(value, :indptrBuffer) do
-        nil -> b
-        v -> wire_add_field_struct(b, 8, buffer__encode(v), 8)
-      end
-
-    b = wire_add_field_offset(b, 6, addr_indptrType)
-
-    b =
-      case Map.get(value, :compressedAxis, :Row) do
-        nil ->
-          throw({:invalid_scalar, :compressedAxis, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(sparse_matrix_compressed_axis_value(v), :i16, :compressedAxis),
-            0,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp sparse_matrix_index_csx__decode_field_compressedAxis(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :Row
-      o -> sparse_matrix_compressed_axis_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
-
-  defp sparse_matrix_index_csx__decode_field_indptrType(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> nil
-      o -> int__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp sparse_matrix_index_csx__decode_field_indptrBuffer(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 -> nil
-      o -> buffer__decode_at(buf, pos + o)
-    end
-  end
-
-  defp sparse_matrix_index_csx__decode_field_indicesType(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 -> nil
-      o -> int__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp sparse_matrix_index_csx__decode_field_indicesBuffer(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 12) do
-      0 -> nil
-      o -> buffer__decode_at(buf, pos + o)
-    end
-  end
-
-  @type sparse_tensor_t :: %{
-          type: type_t(),
-          shape: [tensor_dim_t() | nil],
-          non_zero_length: integer() | nil,
-          sparseIndex: sparse_tensor_index_t(),
-          data: buffer_t() | nil
-        }
-
-  defp sparse_tensor__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      type: sparse_tensor__decode_field_type(buf, pos, depth - 1, budget),
-      shape: sparse_tensor__decode_field_shape(buf, pos, depth - 1, budget),
-      non_zero_length: sparse_tensor__decode_field_non_zero_length(buf, pos),
-      sparseIndex: sparse_tensor__decode_field_sparseIndex(buf, pos, depth - 1, budget),
-      data: sparse_tensor__decode_field_data(buf, pos)
-    }
-  end
-
-  defp sparse_tensor__build(builder, value) when is_map(value) do
-    Enum.each([:type, :shape, :sparseIndex, :data], fn name ->
-      case Map.get(value, name) do
-        nil -> throw({:flatbuf_required, name})
-        _ -> :ok
-      end
-    end)
-
-    b = builder
-
-    {b, disc_type, addr_type} =
-      case Map.get(value, :type) do
-        nil ->
-          {b, 0, nil}
-
-        {variant_atom, variant_value} ->
-          {b2, addr} = type__build_variant(b, variant_atom, variant_value)
-          {b2, type__discriminator(variant_atom), addr}
-      end
-
-    {b, addr_shape} =
-      case Map.get(value, :shape) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = list
-
-          {addrs, b} =
-            Enum.map_reduce(list, b, fn item, acc ->
-              {acc2, a} = tensor_dim__build(acc, item)
-              {a, acc2}
-            end)
-
-          wire_create_offset_vector(b, addrs)
-      end
-
-    {b, disc_sparseIndex, addr_sparseIndex} =
-      case Map.get(value, :sparseIndex) do
-        nil ->
-          {b, 0, nil}
-
-        {variant_atom, variant_value} ->
-          {b2, addr} = sparse_tensor_index__build_variant(b, variant_atom, variant_value)
-          {b2, sparse_tensor_index__discriminator(variant_atom), addr}
-      end
-
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :data) do
-        nil -> b
-        v -> wire_add_field_struct(b, 16, buffer__encode(v), 8)
-      end
-
-    b = wire_add_field_offset(b, 14, addr_sparseIndex)
-    b = wire_add_field_scalar(b, 12, disc_sparseIndex, 0, &wire_push_u8/2)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        10,
-        wire_check_scalar!(Map.get(value, :non_zero_length, 0), :i64, :non_zero_length),
-        0,
-        &wire_push_i64/2
-      )
-
-    b = wire_add_field_offset(b, 8, addr_shape)
-    b = wire_add_field_offset(b, 6, addr_type)
-    b = wire_add_field_scalar(b, 4, disc_type, 0, &wire_push_u8/2)
-    wire_end_table(b)
-  end
-
-  defp sparse_tensor__decode_field_type(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 ->
-        nil
-
-      type_o ->
-        case wire_read_vtable_field(buf, pos, 6) do
-          0 ->
-            nil
-
-          value_o ->
-            disc = wire_read_u8(buf, pos + type_o)
-            abs_pos = wire_follow_uoffset(buf, pos + value_o)
-            type__decode_variant(buf, disc, abs_pos, depth, budget)
-        end
-    end
-  end
-
-  defp sparse_tensor__decode_field_shape(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            tensor_dim__decode_at(
-              buf,
-              wire_follow_uoffset(buf, wire_vector_elem_pos(abs, i, 4)),
-              depth,
-              budget
-            )
-          end
-        end
-    end
-  end
-
-  defp sparse_tensor__decode_field_non_zero_length(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 -> 0
-      o -> wire_read_i64(buf, pos + o)
-    end
-  end
-
-  defp sparse_tensor__decode_field_sparseIndex(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 12) do
-      0 ->
-        nil
-
-      type_o ->
-        case wire_read_vtable_field(buf, pos, 14) do
-          0 ->
-            nil
-
-          value_o ->
-            disc = wire_read_u8(buf, pos + type_o)
-            abs_pos = wire_follow_uoffset(buf, pos + value_o)
-            sparse_tensor_index__decode_variant(buf, disc, abs_pos, depth, budget)
-        end
-    end
-  end
-
-  defp sparse_tensor__decode_field_data(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 16) do
-      0 -> nil
-      o -> buffer__decode_at(buf, pos + o)
-    end
-  end
-
-  @type sparse_tensor_index_coo_t :: %{
-          indicesType: int_t() | nil,
-          indicesStrides: [integer() | nil],
-          indicesBuffer: buffer_t() | nil,
-          isCanonical: boolean()
-        }
-
-  defp sparse_tensor_index_coo__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      indicesType: sparse_tensor_index_coo__decode_field_indicesType(buf, pos, depth - 1, budget),
-      indicesStrides:
-        sparse_tensor_index_coo__decode_field_indicesStrides(buf, pos, depth - 1, budget),
-      indicesBuffer: sparse_tensor_index_coo__decode_field_indicesBuffer(buf, pos),
-      isCanonical: sparse_tensor_index_coo__decode_field_isCanonical(buf, pos)
-    }
-  end
-
-  defp sparse_tensor_index_coo__build(builder, value) when is_map(value) do
-    Enum.each([:indicesType, :indicesBuffer], fn name ->
-      case Map.get(value, name) do
-        nil -> throw({:flatbuf_required, name})
-        _ -> :ok
-      end
-    end)
-
-    b = builder
-
-    {b, addr_indicesType} =
-      case Map.get(value, :indicesType) do
-        nil -> {b, nil}
-        v -> int__build(b, v)
-      end
-
-    {b, addr_indicesStrides} =
-      case Map.get(value, :indicesStrides) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = Enum.map(list, &wire_check_scalar!(&1, :i64, :indicesStrides))
-          wire_create_scalar_vector(b, list, 8, 8, &wire_push_i64/2)
-      end
-
-    b = wire_start_table(b)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        10,
-        wire_check_scalar!(Map.get(value, :isCanonical, false), :bool, :isCanonical),
-        false,
-        &wire_push_bool/2
-      )
-
-    b =
-      case Map.get(value, :indicesBuffer) do
-        nil -> b
-        v -> wire_add_field_struct(b, 8, buffer__encode(v), 8)
-      end
-
-    b = wire_add_field_offset(b, 6, addr_indicesStrides)
-    b = wire_add_field_offset(b, 4, addr_indicesType)
-    wire_end_table(b)
-  end
-
-  defp sparse_tensor_index_coo__decode_field_indicesType(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> nil
-      o -> int__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp sparse_tensor_index_coo__decode_field_indicesStrides(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 8)
-
-          for i <- 0..(count - 1) do
-            wire_read_i64(buf, wire_vector_elem_pos(abs, i, 8))
-          end
-        end
-    end
-  end
-
-  defp sparse_tensor_index_coo__decode_field_indicesBuffer(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 -> nil
-      o -> buffer__decode_at(buf, pos + o)
-    end
-  end
-
-  defp sparse_tensor_index_coo__decode_field_isCanonical(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 -> false
-      o -> wire_read_bool(buf, pos + o)
-    end
-  end
-
-  @type sparse_tensor_index_csf_t :: %{
-          indptrType: int_t() | nil,
-          indptrBuffers: [buffer_t() | nil],
-          indicesType: int_t() | nil,
-          indicesBuffers: [buffer_t() | nil],
-          axisOrder: [integer() | nil]
-        }
-
-  defp sparse_tensor_index_csf__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      indptrType: sparse_tensor_index_csf__decode_field_indptrType(buf, pos, depth - 1, budget),
-      indptrBuffers:
-        sparse_tensor_index_csf__decode_field_indptrBuffers(buf, pos, depth - 1, budget),
-      indicesType: sparse_tensor_index_csf__decode_field_indicesType(buf, pos, depth - 1, budget),
-      indicesBuffers:
-        sparse_tensor_index_csf__decode_field_indicesBuffers(buf, pos, depth - 1, budget),
-      axisOrder: sparse_tensor_index_csf__decode_field_axisOrder(buf, pos, depth - 1, budget)
-    }
-  end
-
-  defp sparse_tensor_index_csf__build(builder, value) when is_map(value) do
-    Enum.each([:indptrType, :indptrBuffers, :indicesType, :indicesBuffers, :axisOrder], fn name ->
-      case Map.get(value, name) do
-        nil -> throw({:flatbuf_required, name})
-        _ -> :ok
-      end
-    end)
-
-    b = builder
-
-    {b, addr_indptrType} =
-      case Map.get(value, :indptrType) do
-        nil -> {b, nil}
-        v -> int__build(b, v)
-      end
-
-    {b, addr_indptrBuffers} =
-      case Map.get(value, :indptrBuffers) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          count = length(list)
-          b1 = wire_start_vector(b, count, 16, 8)
-
-          b2 =
-            list
-            |> Enum.reverse()
-            |> Enum.reduce(b1, fn item, acc ->
-              acc = wire_align(acc, 8)
-              bin = buffer__encode(item)
-              %{acc | bytes: [bin | acc.bytes], size: acc.size + byte_size(bin)}
-            end)
-
-          wire_end_vector(b2, count)
-      end
-
-    {b, addr_indicesType} =
-      case Map.get(value, :indicesType) do
-        nil -> {b, nil}
-        v -> int__build(b, v)
-      end
-
-    {b, addr_indicesBuffers} =
-      case Map.get(value, :indicesBuffers) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          count = length(list)
-          b1 = wire_start_vector(b, count, 16, 8)
-
-          b2 =
-            list
-            |> Enum.reverse()
-            |> Enum.reduce(b1, fn item, acc ->
-              acc = wire_align(acc, 8)
-              bin = buffer__encode(item)
-              %{acc | bytes: [bin | acc.bytes], size: acc.size + byte_size(bin)}
-            end)
-
-          wire_end_vector(b2, count)
-      end
-
-    {b, addr_axisOrder} =
-      case Map.get(value, :axisOrder) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = Enum.map(list, &wire_check_scalar!(&1, :i32, :axisOrder))
-          wire_create_scalar_vector(b, list, 4, 4, &wire_push_i32/2)
-      end
-
-    b = wire_start_table(b)
-    b = wire_add_field_offset(b, 12, addr_axisOrder)
-    b = wire_add_field_offset(b, 10, addr_indicesBuffers)
-    b = wire_add_field_offset(b, 8, addr_indicesType)
-    b = wire_add_field_offset(b, 6, addr_indptrBuffers)
-    b = wire_add_field_offset(b, 4, addr_indptrType)
-    wire_end_table(b)
-  end
-
-  defp sparse_tensor_index_csf__decode_field_indptrType(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> nil
-      o -> int__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp sparse_tensor_index_csf__decode_field_indptrBuffers(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 16)
-
-          for i <- 0..(count - 1) do
-            buffer__decode_at(buf, wire_vector_elem_pos(abs, i, 16))
-          end
-        end
-    end
-  end
-
-  defp sparse_tensor_index_csf__decode_field_indicesType(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 -> nil
-      o -> int__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp sparse_tensor_index_csf__decode_field_indicesBuffers(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 16)
-
-          for i <- 0..(count - 1) do
-            buffer__decode_at(buf, wire_vector_elem_pos(abs, i, 16))
-          end
-        end
-    end
-  end
-
-  defp sparse_tensor_index_csf__decode_field_axisOrder(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 12) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            wire_read_i32(buf, wire_vector_elem_pos(abs, i, 4))
-          end
-        end
-    end
-  end
-
   @type struct__t :: %{}
-
-  defp struct___decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp struct___build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
-
-  @type tensor_t :: %{
-          type: type_t(),
-          shape: [tensor_dim_t() | nil],
-          strides: [integer() | nil],
-          data: buffer_t() | nil
-        }
-
-  defp tensor__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      type: tensor__decode_field_type(buf, pos, depth - 1, budget),
-      shape: tensor__decode_field_shape(buf, pos, depth - 1, budget),
-      strides: tensor__decode_field_strides(buf, pos, depth - 1, budget),
-      data: tensor__decode_field_data(buf, pos)
-    }
-  end
-
-  defp tensor__build(builder, value) when is_map(value) do
-    Enum.each([:type, :shape, :data], fn name ->
-      case Map.get(value, name) do
-        nil -> throw({:flatbuf_required, name})
-        _ -> :ok
-      end
-    end)
-
-    b = builder
-
-    {b, disc_type, addr_type} =
-      case Map.get(value, :type) do
-        nil ->
-          {b, 0, nil}
-
-        {variant_atom, variant_value} ->
-          {b2, addr} = type__build_variant(b, variant_atom, variant_value)
-          {b2, type__discriminator(variant_atom), addr}
-      end
-
-    {b, addr_shape} =
-      case Map.get(value, :shape) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = list
-
-          {addrs, b} =
-            Enum.map_reduce(list, b, fn item, acc ->
-              {acc2, a} = tensor_dim__build(acc, item)
-              {a, acc2}
-            end)
-
-          wire_create_offset_vector(b, addrs)
-      end
-
-    {b, addr_strides} =
-      case Map.get(value, :strides) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = Enum.map(list, &wire_check_scalar!(&1, :i64, :strides))
-          wire_create_scalar_vector(b, list, 8, 8, &wire_push_i64/2)
-      end
-
-    b = wire_start_table(b)
-
-    b =
-      case Map.get(value, :data) do
-        nil -> b
-        v -> wire_add_field_struct(b, 12, buffer__encode(v), 8)
-      end
-
-    b = wire_add_field_offset(b, 10, addr_strides)
-    b = wire_add_field_offset(b, 8, addr_shape)
-    b = wire_add_field_offset(b, 6, addr_type)
-    b = wire_add_field_scalar(b, 4, disc_type, 0, &wire_push_u8/2)
-    wire_end_table(b)
-  end
-
-  defp tensor__decode_field_type(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 ->
-        nil
-
-      type_o ->
-        case wire_read_vtable_field(buf, pos, 6) do
-          0 ->
-            nil
-
-          value_o ->
-            disc = wire_read_u8(buf, pos + type_o)
-            abs_pos = wire_follow_uoffset(buf, pos + value_o)
-            type__decode_variant(buf, disc, abs_pos, depth, budget)
-        end
-    end
-  end
-
-  defp tensor__decode_field_shape(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            tensor_dim__decode_at(
-              buf,
-              wire_follow_uoffset(buf, wire_vector_elem_pos(abs, i, 4)),
-              depth,
-              budget
-            )
-          end
-        end
-    end
-  end
-
-  defp tensor__decode_field_strides(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 8)
-
-          for i <- 0..(count - 1) do
-            wire_read_i64(buf, wire_vector_elem_pos(abs, i, 8))
-          end
-        end
-    end
-  end
-
-  defp tensor__decode_field_data(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 12) do
-      0 -> nil
-      o -> buffer__decode_at(buf, pos + o)
-    end
-  end
-
-  @type tensor_dim_t :: %{size: integer() | nil, name: String.t() | nil}
-
-  defp tensor_dim__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      size: tensor_dim__decode_field_size(buf, pos),
-      name: tensor_dim__decode_field_name(buf, pos)
-    }
-  end
-
-  defp tensor_dim__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_name} =
-      case Map.get(value, :name) do
-        nil -> {b, nil}
-        s when is_binary(s) -> wire_create_string(b, s)
-      end
-
-    b = wire_start_table(b)
-    b = wire_add_field_offset(b, 6, addr_name)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        4,
-        wire_check_scalar!(Map.get(value, :size, 0), :i64, :size),
-        0,
-        &wire_push_i64/2
-      )
-
-    wire_end_table(b)
-  end
-
-  defp tensor_dim__decode_field_size(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> 0
-      o -> wire_read_i64(buf, pos + o)
-    end
-  end
-
-  defp tensor_dim__decode_field_name(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> nil
-      o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
-    end
-  end
 
   @type time_t :: %{unit: time_unit_t() | nil, bitWidth: integer() | nil}
 
-  defp time__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      unit: time__decode_field_unit(buf, pos),
-      bitWidth: time__decode_field_bitWidth(buf, pos)
-    }
-  end
-
-  defp time__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-
-    b =
-      wire_add_field_scalar(
-        b,
-        6,
-        wire_check_scalar!(Map.get(value, :bitWidth, 32), :i32, :bitWidth),
-        32,
-        &wire_push_i32/2
-      )
-
-    b =
-      case Map.get(value, :unit, :MILLISECOND) do
-        nil ->
-          throw({:invalid_scalar, :unit, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(time_unit_value(v), :i16, :unit),
-            1,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp time__decode_field_unit(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :MILLISECOND
-      o -> time_unit_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
-
-  defp time__decode_field_bitWidth(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> 32
-      o -> wire_read_i32(buf, pos + o)
-    end
-  end
-
   @type timestamp_t :: %{unit: time_unit_t() | nil, timezone: String.t() | nil}
-
-  defp timestamp__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      unit: timestamp__decode_field_unit(buf, pos),
-      timezone: timestamp__decode_field_timezone(buf, pos)
-    }
-  end
-
-  defp timestamp__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_timezone} =
-      case Map.get(value, :timezone) do
-        nil -> {b, nil}
-        s when is_binary(s) -> wire_create_string(b, s)
-      end
-
-    b = wire_start_table(b)
-    b = wire_add_field_offset(b, 6, addr_timezone)
-
-    b =
-      case Map.get(value, :unit, :SECOND) do
-        nil ->
-          throw({:invalid_scalar, :unit, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(time_unit_value(v), :i16, :unit),
-            0,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp timestamp__decode_field_unit(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :SECOND
-      o -> time_unit_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
-
-  defp timestamp__decode_field_timezone(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> nil
-      o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
-    end
-  end
 
   @type union_t :: %{mode: union_mode_t() | nil, typeIds: [integer() | nil]}
 
-  defp union__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      mode: union__decode_field_mode(buf, pos),
-      typeIds: union__decode_field_typeIds(buf, pos, depth - 1, budget)
-    }
-  end
-
-  defp union__build(builder, value) when is_map(value) do
-    b = builder
-
-    {b, addr_typeIds} =
-      case Map.get(value, :typeIds) do
-        nil ->
-          {b, nil}
-
-        list when is_list(list) ->
-          list = Enum.map(list, &wire_check_scalar!(&1, :i32, :typeIds))
-          wire_create_scalar_vector(b, list, 4, 4, &wire_push_i32/2)
-      end
-
-    b = wire_start_table(b)
-    b = wire_add_field_offset(b, 6, addr_typeIds)
-
-    b =
-      case Map.get(value, :mode, :Sparse) do
-        nil ->
-          throw({:invalid_scalar, :mode, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(union_mode_value(v), :i16, :mode),
-            0,
-            &wire_push_i16/2
-          )
-      end
-
-    wire_end_table(b)
-  end
-
-  defp union__decode_field_mode(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :Sparse
-      o -> union_mode_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
-
-  defp union__decode_field_typeIds(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            wire_read_i32(buf, wire_vector_elem_pos(abs, i, 4))
-          end
-        end
-    end
-  end
-
   @type utf8_t :: %{}
-
-  defp utf8__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp utf8__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
 
   @type utf8_view_t :: %{}
 
-  defp utf8_view__decode_at(_buf, _pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{}
-  end
-
-  defp utf8_view__build(builder, value) when is_map(value) do
-    b = builder
-    b = wire_start_table(b)
-    wire_end_table(b)
-  end
-
   @type block_t :: %{offset: integer(), metaDataLength: integer(), bodyLength: integer()}
 
-  @spec block__decode_at(binary(), non_neg_integer()) :: block_t()
-  defp block__decode_at(buf, pos) do
-    %{
-      offset: wire_read_i64(buf, pos + 0),
-      metaDataLength: wire_read_i32(buf, pos + 8),
-      bodyLength: wire_read_i64(buf, pos + 16)
-    }
+  defp block__decode_vec(<<>>), do: []
+
+  defp block__decode_vec(
+         <<v0::little-signed-64, v1::little-signed-32, _::size(32), v2::little-signed-64,
+           rest::binary>>
+       ) do
+    [%{offset: v0, metaDataLength: v1, bodyLength: v2} | block__decode_vec(rest)]
   end
 
   @spec block__encode(block_t() | map()) :: binary()
   defp block__encode(value) do
     _ = value
 
-    <<wire_check_scalar!(Map.get(value, :offset, 0), :i64, :offset)::little-signed-64,
-      wire_check_scalar!(Map.get(value, :metaDataLength, 0), :i32, :metaDataLength)::little-signed-32,
-      0::size(32),
-      wire_check_scalar!(Map.get(value, :bodyLength, 0), :i64, :bodyLength)::little-signed-64>>
+    <<wire_check_i64(Map.get(value, :offset, 0), :offset)::little-signed-64,
+      wire_check_i32(Map.get(value, :metaDataLength, 0), :metaDataLength)::little-signed-32,
+      0::size(32), wire_check_i64(Map.get(value, :bodyLength, 0), :bodyLength)::little-signed-64>>
   end
+
+  defp block__encode_vec([item | rest]), do: [block__encode(item) | block__encode_vec(rest)]
+  defp block__encode_vec([]), do: []
 
   @type footer_t :: %{
           version: metadata_version_t() | nil,
@@ -3155,10 +888,13 @@ defmodule Arrow.Ipc.Flatbuf do
   """
   @spec decode_footer(binary(), keyword()) :: {:ok, footer_t()} | {:error, term()}
   def decode_footer(buf, opts \\ []) when is_binary(buf) and is_list(opts) do
-    {depth, budget} = wire_limits(buf, opts)
+    {depth, budget} = wire_decode_limits(buf, opts)
 
     try do
-      {:ok, footer__decode_at(buf, wire_root_table_pos(buf), depth, budget)}
+      {value, _budget} =
+        table__decode_at(@tag_footer, buf, wire_root_table_pos(buf), depth, budget)
+
+      {:ok, value}
     rescue
       e in [MatchError, ArgumentError, FunctionClauseError] ->
         {:error, {:malformed_buffer, e}}
@@ -3210,6 +946,7 @@ defmodule Arrow.Ipc.Flatbuf do
       {:flatbuf_required, _} = err -> {:error, err}
       {:scalar_out_of_range, _, _, _} = err -> {:error, err}
       {:invalid_scalar, _, _, _} = err -> {:error, err}
+      {:excluded_union_member, _} = err -> {:error, err}
     end
   end
 
@@ -3228,19 +965,8 @@ defmodule Arrow.Ipc.Flatbuf do
       {:flatbuf_required, _} = err -> {:error, err}
       {:scalar_out_of_range, _, _, _} = err -> {:error, err}
       {:invalid_scalar, _, _, _} = err -> {:error, err}
+      {:excluded_union_member, _} = err -> {:error, err}
     end
-  end
-
-  defp footer__decode_at(buf, pos, depth, budget) do
-    wire_charge_table(depth, budget)
-
-    %{
-      version: footer__decode_field_version(buf, pos),
-      schema: footer__decode_field_schema(buf, pos, depth - 1, budget),
-      dictionaries: footer__decode_field_dictionaries(buf, pos, depth - 1, budget),
-      recordBatches: footer__decode_field_recordBatches(buf, pos, depth - 1, budget),
-      custom_metadata: footer__decode_field_custom_metadata(buf, pos, depth - 1, budget)
-    }
   end
 
   @doc "Build this table inside an existing builder. Returns `{builder, addr}`."
@@ -3250,7 +976,7 @@ defmodule Arrow.Ipc.Flatbuf do
     {b, addr_schema} =
       case Map.get(value, :schema) do
         nil -> {b, nil}
-        v -> schema__build(b, v)
+        v -> table__build(@tag_schema, b, v)
       end
 
     {b, addr_dictionaries} =
@@ -3259,19 +985,7 @@ defmodule Arrow.Ipc.Flatbuf do
           {b, nil}
 
         list when is_list(list) ->
-          count = length(list)
-          b1 = wire_start_vector(b, count, 24, 8)
-
-          b2 =
-            list
-            |> Enum.reverse()
-            |> Enum.reduce(b1, fn item, acc ->
-              acc = wire_align(acc, 8)
-              bin = block__encode(item)
-              %{acc | bytes: [bin | acc.bytes], size: acc.size + byte_size(bin)}
-            end)
-
-          wire_end_vector(b2, count)
+          wire_create_vector(b, block__encode_vec(list), length(list), 24, 8)
       end
 
     {b, addr_recordBatches} =
@@ -3280,19 +994,7 @@ defmodule Arrow.Ipc.Flatbuf do
           {b, nil}
 
         list when is_list(list) ->
-          count = length(list)
-          b1 = wire_start_vector(b, count, 24, 8)
-
-          b2 =
-            list
-            |> Enum.reverse()
-            |> Enum.reduce(b1, fn item, acc ->
-              acc = wire_align(acc, 8)
-              bin = block__encode(item)
-              %{acc | bytes: [bin | acc.bytes], size: acc.size + byte_size(bin)}
-            end)
-
-          wire_end_vector(b2, count)
+          wire_create_vector(b, block__encode_vec(list), length(list), 24, 8)
       end
 
     {b, addr_custom_metadata} =
@@ -3302,14 +1004,8 @@ defmodule Arrow.Ipc.Flatbuf do
 
         list when is_list(list) ->
           list = list
-
-          {addrs, b} =
-            Enum.map_reduce(list, b, fn item, acc ->
-              {acc2, a} = key_value__build(acc, item)
-              {a, acc2}
-            end)
-
-          wire_create_offset_vector(b, addrs)
+          {b, addrs} = table__build_vec(@tag_key_value, b, list, [])
+          wire_offset_vector(b, addrs)
       end
 
     b = wire_start_table(b)
@@ -3320,102 +1016,11 @@ defmodule Arrow.Ipc.Flatbuf do
 
     b =
       case Map.get(value, :version, :V1) do
-        nil ->
-          throw({:invalid_scalar, :version, :i16, nil})
-
-        v ->
-          wire_add_field_scalar(
-            b,
-            4,
-            wire_check_scalar!(metadata_version_value(v), :i16, :version),
-            0,
-            &wire_push_i16/2
-          )
+        nil -> throw({:invalid_scalar, :version, :i16, nil})
+        v -> wire_add_i16(b, 4, metadata_version_value(v), 0)
       end
 
     wire_end_table(b)
-  end
-
-  defp footer__decode_field_version(buf, pos) do
-    case wire_read_vtable_field(buf, pos, 4) do
-      0 -> :V1
-      o -> metadata_version_from_value(wire_read_i16(buf, pos + o))
-    end
-  end
-
-  defp footer__decode_field_schema(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 6) do
-      0 -> nil
-      o -> schema__decode_at(buf, wire_follow_uoffset(buf, pos + o), depth, budget)
-    end
-  end
-
-  defp footer__decode_field_dictionaries(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 8) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 24)
-
-          for i <- 0..(count - 1) do
-            block__decode_at(buf, wire_vector_elem_pos(abs, i, 24))
-          end
-        end
-    end
-  end
-
-  defp footer__decode_field_recordBatches(buf, pos, _depth, budget) do
-    case wire_read_vtable_field(buf, pos, 10) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 24)
-
-          for i <- 0..(count - 1) do
-            block__decode_at(buf, wire_vector_elem_pos(abs, i, 24))
-          end
-        end
-    end
-  end
-
-  defp footer__decode_field_custom_metadata(buf, pos, depth, budget) do
-    case wire_read_vtable_field(buf, pos, 12) do
-      0 ->
-        []
-
-      o ->
-        abs = wire_follow_uoffset(buf, pos + o)
-        count = wire_read_vector_count(buf, abs)
-
-        if count == 0 do
-          []
-        else
-          wire_charge(budget, count * 4)
-
-          for i <- 0..(count - 1) do
-            key_value__decode_at(
-              buf,
-              wire_follow_uoffset(buf, wire_vector_elem_pos(abs, i, 4)),
-              depth,
-              budget
-            )
-          end
-        end
-    end
   end
 
   @doc """
@@ -3441,66 +1046,118 @@ defmodule Arrow.Ipc.Flatbuf do
     builder |> wire_finish(root_addr, opts) |> wire_to_binary()
   end
 
-  defp wire_read_u8(buf, off), do: :binary.at(buf, off)
-
-  defp wire_read_i8(buf, off) do
-    <<v::signed-8>> = binary_part(buf, off, 1)
-    v
-  end
-
-  defp wire_read_u16(buf, off) do
-    <<v::little-16>> = binary_part(buf, off, 2)
-    v
-  end
-
-  defp wire_read_i16(buf, off) do
-    <<v::little-signed-16>> = binary_part(buf, off, 2)
-    v
-  end
-
-  defp wire_read_u32(buf, off) do
-    <<v::little-32>> = binary_part(buf, off, 4)
-    v
-  end
-
-  defp wire_read_i32(buf, off) do
-    <<v::little-signed-32>> = binary_part(buf, off, 4)
-    v
-  end
-
-  defp wire_read_i64(buf, off) do
-    <<v::little-signed-64>> = binary_part(buf, off, 8)
-    v
-  end
-
   defp wire_read_bool(buf, off), do: wire_read_u8(buf, off) != 0
 
   defp wire_follow_uoffset(buf, off), do: off + wire_read_u32(buf, off)
 
   defp wire_root_table_pos(buf), do: wire_follow_uoffset(buf, 0)
 
-  defp wire_read_vtable_field(buf, table_pos, slot) do
-    soffset = wire_read_i32(buf, table_pos)
-    vt_pos = table_pos - soffset
-    vt_size = wire_read_u16(buf, vt_pos)
-
-    if slot >= vt_size do
-      0
-    else
-      wire_read_u16(buf, vt_pos + slot)
-    end
+  defp wire_vt_slot(buf, vt, vt_size, slot) do
+    if slot < vt_size, do: wire_read_u16(buf, vt + slot), else: 0
   end
 
   defp wire_read_string_at(buf, pos) do
-    len = wire_read_u32(buf, pos)
-    binary_part(buf, pos + 4, len)
+    <<_::binary-size(^pos), len::little-32, str::binary-size(len), _::binary>> = buf
+    str
   end
 
   defp wire_read_vector_count(buf, pos), do: wire_read_u32(buf, pos)
 
-  defp wire_vector_elem_pos(pos, i, elem_size), do: pos + 4 + i * elem_size
+  defp wire_read_u8(buf, off) do
+    <<_::binary-size(^off), v::8, _::binary>> = buf
+    v
+  end
 
-  defp wire_limits(buf, opts) do
+  defp wire_put_u8(b, slot, v), do: wire_field(b, slot, 1, <<v::8>>)
+
+  defp wire_add_u8(b, _slot, v, default) when v == default, do: b
+  defp wire_add_u8(b, slot, v, _default), do: wire_put_u8(b, slot, v)
+
+  defp wire_read_i8(buf, off) do
+    <<_::binary-size(^off), v::signed-8, _::binary>> = buf
+    v
+  end
+
+  defp wire_put_i8(b, slot, v), do: wire_field(b, slot, 1, <<v::signed-8>>)
+
+  defp wire_add_i8(b, _slot, v, default) when v == default, do: b
+  defp wire_add_i8(b, slot, v, _default), do: wire_put_i8(b, slot, v)
+
+  defp wire_read_u16(buf, off) do
+    <<_::binary-size(^off), v::little-16, _::binary>> = buf
+    v
+  end
+
+  defp wire_read_i16(buf, off) do
+    <<_::binary-size(^off), v::little-signed-16, _::binary>> = buf
+    v
+  end
+
+  defp wire_put_i16(b, slot, v), do: wire_field(b, slot, 2, <<v::little-signed-16>>)
+
+  defp wire_add_i16(b, _slot, v, default) when v == default, do: b
+  defp wire_add_i16(b, slot, v, _default), do: wire_put_i16(b, slot, v)
+
+  defp wire_read_u32(buf, off) do
+    <<_::binary-size(^off), v::little-32, _::binary>> = buf
+    v
+  end
+
+  defp wire_read_i32(buf, off) do
+    <<_::binary-size(^off), v::little-signed-32, _::binary>> = buf
+    v
+  end
+
+  defp wire_vec_i32(<<v::little-signed-32, rest::binary>>), do: [v | wire_vec_i32(rest)]
+  defp wire_vec_i32(<<>>), do: []
+
+  defp wire_check_i32(value, _field)
+       when is_integer(value) and value >= -2_147_483_648 and value <= 2_147_483_647,
+       do: value
+
+  defp wire_check_i32(value, field), do: wire_scalar_error(value, :i32, field)
+
+  defp wire_pack_i32([v | rest], field, acc),
+    do: wire_pack_i32(rest, field, <<acc::binary, wire_check_i32(v, field)::little-signed-32>>)
+
+  defp wire_pack_i32([], _field, acc), do: acc
+
+  defp wire_put_i32(b, slot, v), do: wire_field(b, slot, 4, <<v::little-signed-32>>)
+
+  defp wire_add_i32(b, _slot, v, default) when v == default, do: b
+  defp wire_add_i32(b, slot, v, _default), do: wire_put_i32(b, slot, v)
+
+  defp wire_read_i64(buf, off) do
+    <<_::binary-size(^off), v::little-signed-64, _::binary>> = buf
+    v
+  end
+
+  defp wire_vec_i64(<<v::little-signed-64, rest::binary>>), do: [v | wire_vec_i64(rest)]
+  defp wire_vec_i64(<<>>), do: []
+
+  defp wire_check_i64(value, _field)
+       when is_integer(value) and value >= -288_230_376_151_711_743 and
+              value <= 288_230_376_151_711_743,
+       do: value
+
+  defp wire_check_i64(value, _field)
+       when is_integer(value) and value >= -9_223_372_036_854_775_808 and
+              value <= 9_223_372_036_854_775_807,
+       do: value
+
+  defp wire_check_i64(value, field), do: wire_scalar_error(value, :i64, field)
+
+  defp wire_pack_i64([v | rest], field, acc),
+    do: wire_pack_i64(rest, field, <<acc::binary, wire_check_i64(v, field)::little-signed-64>>)
+
+  defp wire_pack_i64([], _field, acc), do: acc
+
+  defp wire_put_i64(b, slot, v), do: wire_field(b, slot, 8, <<v::little-signed-64>>)
+
+  defp wire_add_i64(b, _slot, v, default) when v == default, do: b
+  defp wire_add_i64(b, slot, v, _default), do: wire_put_i64(b, slot, v)
+
+  defp wire_limit_opts(buf, opts) do
     max_depth =
       case Keyword.get(opts, :max_depth, 64) do
         n when is_integer(n) and n >= 0 ->
@@ -3511,7 +1168,7 @@ defmodule Arrow.Ipc.Flatbuf do
                 ":max_depth must be a non-negative integer, got: " <> inspect(other)
       end
 
-    initial =
+    budget =
       case Keyword.get(opts, :budget) do
         nil ->
           max(byte_size(buf), 1024)
@@ -3527,258 +1184,208 @@ defmodule Arrow.Ipc.Flatbuf do
                 ":budget must be a non-negative integer or :infinity, got: " <> inspect(other)
       end
 
-    budget = :atomics.new(1, signed: true)
-    :atomics.put(budget, 1, initial)
     {max_depth, budget}
   end
 
-  defp wire_charge_table(depth, budget) do
-    if depth <= 0, do: throw({:flatbuf_limit, :depth_exceeded})
-    wire_charge(budget, 4)
+  defp wire_decode_limits(buf, []), do: {64, max(byte_size(buf), 1024)}
+
+  defp wire_decode_limits(buf, opts) do
+    {max_depth, budget} = wire_limit_opts(buf, opts)
+    {max_depth, min(budget, 0x3FFFFFFFFFFFFFF)}
   end
 
-  defp wire_charge(budget, n) do
-    if :atomics.sub_get(budget, 1, n) < 0 do
-      throw({:flatbuf_limit, :budget_exceeded})
-    end
+  defp wire_charge_table(depth, budget) when depth > 0 and budget >= 4, do: budget - 4
 
-    :ok
+  defp wire_charge_table(depth, _budget) when depth <= 0,
+    do: throw({:flatbuf_limit, :depth_exceeded})
+
+  defp wire_charge_table(_depth, _budget), do: throw({:flatbuf_limit, :budget_exceeded})
+
+  defp wire_charge(budget, n) when n <= budget, do: budget - n
+  defp wire_charge(_budget, _n), do: throw({:flatbuf_limit, :budget_exceeded})
+
+  defp wire_scalar_error(value, kind, field) when is_integer(value),
+    do: throw({:scalar_out_of_range, field, kind, value})
+
+  defp wire_scalar_error(value, kind, field), do: throw({:invalid_scalar, field, kind, value})
+
+  defp wire_check_bool(value, _field) when is_boolean(value), do: value
+  defp wire_check_bool(value, field), do: throw({:invalid_scalar, field, :bool, value})
+
+  defp wire_new_builder do
+    %{bytes: [], size: 0, minalign: 1, current_object: nil, string_cache: %{}, vtables: %{}}
   end
-
-  defp wire_check_scalar!(value, kind, field) do
-    cond do
-      kind == :bool ->
-        if is_boolean(value), do: value, else: throw({:invalid_scalar, field, :bool, value})
-
-      kind == :f32 or kind == :f64 ->
-        if is_number(value) or value in [:nan, :infinity, :neg_infinity],
-          do: value,
-          else: throw({:invalid_scalar, field, kind, value})
-
-      true ->
-        {lo, hi} = wire_scalar_range(kind)
-
-        cond do
-          not is_integer(value) -> throw({:invalid_scalar, field, kind, value})
-          value < lo or value > hi -> throw({:scalar_out_of_range, field, kind, value})
-          true -> value
-        end
-    end
-  end
-
-  defp wire_scalar_range(:i8), do: {-0x80, 0x7F}
-  defp wire_scalar_range(:u8), do: {0, 0xFF}
-  defp wire_scalar_range(:i16), do: {-0x8000, 0x7FFF}
-  defp wire_scalar_range(:u16), do: {0, 0xFFFF}
-  defp wire_scalar_range(:i32), do: {-0x80000000, 0x7FFFFFFF}
-  defp wire_scalar_range(:u32), do: {0, 0xFFFFFFFF}
-  defp wire_scalar_range(:i64), do: {-0x8000000000000000, 0x7FFFFFFFFFFFFFFF}
-  defp wire_scalar_range(:u64), do: {0, 0xFFFFFFFFFFFFFFFF}
-
-  defp wire_new_builder,
-    do: %{bytes: [], size: 0, minalign: 1, current_object: nil, string_cache: %{}, vtables: %{}}
 
   defp wire_to_binary(%{bytes: bytes}), do: IO.iodata_to_binary(bytes)
 
-  defp wire_push_raw(b, bin) when is_binary(bin) do
-    case byte_size(bin) do
-      0 -> b
-      n -> %{b | bytes: [bin | b.bytes], size: b.size + n}
-    end
-  end
-
   defp wire_pad_to(pos, n) do
-    r = rem(pos, n)
-    if r == 0, do: 0, else: n - r
-  end
-
-  defp wire_align(b, n) do
-    pad = wire_pad_to(b.size, n)
-
-    b
-    |> Map.update!(:minalign, &max(&1, n))
-    |> wire_push_raw(:binary.copy(<<0>>, pad))
-  end
-
-  defp wire_pre_align(b, len, n) do
-    pad = wire_pad_to(b.size + len, n)
-
-    b
-    |> Map.update!(:minalign, &max(&1, n))
-    |> wire_push_raw(:binary.copy(<<0>>, pad))
-  end
-
-  defp wire_push_u8(b, v), do: b |> wire_align(1) |> wire_push_raw(<<v::8>>)
-
-  defp wire_push_i8(b, v), do: b |> wire_align(1) |> wire_push_raw(<<v::signed-8>>)
-
-  defp wire_push_i16(b, v), do: b |> wire_align(2) |> wire_push_raw(<<v::little-signed-16>>)
-
-  defp wire_push_i32(b, v), do: b |> wire_align(4) |> wire_push_raw(<<v::little-signed-32>>)
-
-  defp wire_push_i64(b, v), do: b |> wire_align(8) |> wire_push_raw(<<v::little-signed-64>>)
-
-  defp wire_push_bool(b, v), do: wire_push_u8(b, if(v, do: 1, else: 0))
-
-  defp wire_create_string(b, str) when is_binary(str) do
-    len = byte_size(str)
-    b = wire_pre_align(b, len + 1, 4)
-    b = wire_push_raw(b, <<0>>)
-    b = wire_push_raw(b, str)
-    b = b |> Map.update!(:minalign, &max(&1, 4)) |> wire_push_raw(<<len::little-32>>)
-    {b, b.size}
-  end
-
-  defp wire_start_vector(b, count, elem_size, elem_align) do
-    total = count * elem_size
-
-    b
-    |> wire_pre_align(total, 4)
-    |> wire_pre_align(total, elem_align)
-  end
-
-  defp wire_end_vector(b, count) do
-    b =
-      b
-      |> Map.update!(:minalign, &max(&1, 4))
-      |> wire_push_raw(<<count::little-32>>)
-
-    {b, b.size}
-  end
-
-  defp wire_create_scalar_vector(b, values, elem_size, elem_align, push_fn) do
-    count = length(values)
-    b = wire_start_vector(b, count, elem_size, elem_align)
-
-    b =
-      values
-      |> Enum.reverse()
-      |> Enum.reduce(b, fn v, acc -> push_fn.(acc, v) end)
-
-    wire_end_vector(b, count)
-  end
-
-  defp wire_create_offset_vector(b, addrs) do
-    count = length(addrs)
-    b = wire_start_vector(b, count, 4, 4)
-
-    b =
-      addrs
-      |> Enum.reverse()
-      |> Enum.reduce(b, fn addr, acc ->
-        acc = wire_align(acc, 4)
-        uoff = if addr == nil, do: 0, else: acc.size + 4 - addr
-        wire_push_raw(acc, <<uoff::little-32>>)
-      end)
-
-    wire_end_vector(b, count)
-  end
-
-  defp wire_start_table(b) do
-    if b.current_object != nil, do: raise(ArgumentError, "table already in progress")
-    b = wire_align(b, 4)
-    %{b | current_object: %{start_size: b.size, slots: []}}
-  end
-
-  defp wire_slot(b, slot_num, field_addr) do
-    obj = b.current_object
-    %{b | current_object: %{obj | slots: [{slot_num, field_addr} | obj.slots]}}
-  end
-
-  defp wire_add_field_scalar(b, slot_num, value, default, push_fn) do
-    if value == default do
-      b
-    else
-      b = push_fn.(b, value)
-      wire_slot(b, slot_num, b.size)
+    case rem(pos, n) do
+      0 -> 0
+      r -> n - r
     end
   end
 
-  defp wire_add_field_offset(b, slot_num, target_addr) do
-    case target_addr do
-      nil ->
+  defp wire_put(b, bin), do: %{b | bytes: [bin | b.bytes], size: b.size + byte_size(bin)}
+
+  defp wire_pre_align(%{size: size, minalign: minalign} = b, len, n) do
+    case wire_pad_to(size + len, n) do
+      0 when n > minalign ->
+        %{b | minalign: n}
+
+      0 ->
         b
 
-      addr ->
-        b = wire_align(b, 4)
-        uoff = b.size + 4 - addr
-        b = wire_push_raw(b, <<uoff::little-32>>)
-        wire_slot(b, slot_num, b.size)
-    end
-  end
-
-  defp wire_add_field_struct(b, slot_num, bin, struct_align) do
-    b = wire_align(b, struct_align)
-    b = wire_push_raw(b, bin)
-    wire_slot(b, slot_num, b.size)
-  end
-
-  defp wire_end_table(b) do
-    obj = b.current_object
-    slots = obj.slots
-    start_size = obj.start_size
-
-    max_slot =
-      case slots do
-        [] -> 0
-        _ -> slots |> Enum.map(&elem(&1, 0)) |> Enum.max()
-      end
-
-    num_field_slots =
-      cond do
-        max_slot < 4 -> 0
-        true -> div(max_slot - 4, 2) + 1
-      end
-
-    max_voffset = 4 + num_field_slots * 2
-
-    b = wire_align(b, 4)
-    s_addr = b.size + 4
-    table_object_size = s_addr - start_size
-
-    locs_by_slot = Map.new(slots)
-
-    entries =
-      if num_field_slots == 0 do
-        []
-      else
-        for i <- 0..(num_field_slots - 1) do
-          slot_num = 4 + i * 2
-
-          case Map.fetch(locs_by_slot, slot_num) do
-            {:ok, f_addr} -> <<s_addr - f_addr::little-16>>
-            :error -> <<0::little-16>>
-          end
-        end
-      end
-
-    vt_bin =
-      IO.iodata_to_binary([
-        <<max_voffset::little-16>>,
-        <<table_object_size::little-16>>,
-        entries
-      ])
-
-    case Map.fetch(b.vtables, vt_bin) do
-      {:ok, existing_v_addr} ->
-        soffset_value = existing_v_addr - s_addr
-        b = wire_push_raw(b, <<soffset_value::little-signed-32>>)
-        {%{b | current_object: nil}, s_addr}
-
-      :error ->
-        v_addr = s_addr + max_voffset
-        soffset_value = v_addr - s_addr
-
-        b = wire_push_raw(b, <<soffset_value::little-signed-32>>)
-
-        b =
+      pad ->
+        %{
           b
-          |> Map.update!(:minalign, &max(&1, 2))
-          |> wire_push_raw(vt_bin)
-
-        {%{b | current_object: nil, vtables: Map.put(b.vtables, vt_bin, v_addr)}, s_addr}
+          | bytes: [<<0::size(pad)-unit(8)>> | b.bytes],
+            size: size + pad,
+            minalign: max(minalign, n)
+        }
     end
   end
+
+  defp wire_field(b, slot, n, bin) do
+    %{bytes: bytes, size: size, minalign: minalign, current_object: {start, slots}} = b
+
+    case rem(size, n) do
+      0 ->
+        addr = size + byte_size(bin)
+
+        %{
+          b
+          | bytes: [bin | bytes],
+            size: addr,
+            minalign: max(minalign, n),
+            current_object: {start, [{slot, addr} | slots]}
+        }
+
+      r ->
+        addr = size + n - r + byte_size(bin)
+
+        %{
+          b
+          | bytes: [bin, <<0::size(n - r)-unit(8)>> | bytes],
+            size: addr,
+            minalign: max(minalign, n),
+            current_object: {start, [{slot, addr} | slots]}
+        }
+    end
+  end
+
+  defp wire_put_bool(b, slot, v), do: wire_field(b, slot, 1, if(v, do: <<1>>, else: <<0>>))
+
+  defp wire_add_bool(b, _slot, v, default) when v == default, do: b
+  defp wire_add_bool(b, slot, v, _default), do: wire_put_bool(b, slot, v)
+
+  defp wire_create_string(%{size: size, minalign: minalign} = b, str) when is_binary(str) do
+    len = byte_size(str)
+    pad = wire_pad_to(size + len + 1, 4)
+    addr = size + pad + len + 5
+
+    b = %{
+      b
+      | bytes: [<<len::little-32>>, str, <<0::size(pad + 1)-unit(8)>> | b.bytes],
+        size: addr,
+        minalign: max(minalign, 4)
+    }
+
+    {b, addr}
+  end
+
+  defp wire_create_vector(b, body, count, elem_size, elem_align) do
+    total = count * elem_size
+    b = b |> wire_pre_align(total, 4) |> wire_pre_align(total, elem_align)
+    addr = b.size + total + 4
+    {%{b | bytes: [<<count::little-32>>, body | b.bytes], size: addr}, addr}
+  end
+
+  defp wire_offset_vector(b, rev_addrs) do
+    b = wire_pre_align(b, length(rev_addrs) * 4, 4)
+    {body, count, size} = wire_offsets(rev_addrs, b.size, [], 0)
+    addr = size + 4
+    {%{b | bytes: [<<count::little-32>>, body | b.bytes], size: addr}, addr}
+  end
+
+  defp wire_offsets([addr | rest], size, acc, count),
+    do: wire_offsets(rest, size + 4, [<<size + 4 - addr::little-32>> | acc], count + 1)
+
+  defp wire_offsets([], size, acc, count), do: {acc, count, size}
+
+  defp wire_start_table(%{current_object: nil} = b) do
+    b = wire_pre_align(b, 0, 4)
+    %{b | current_object: {b.size, []}}
+  end
+
+  defp wire_start_table(_b), do: raise(ArgumentError, "table already in progress")
+
+  defp wire_add_field_offset(b, _slot, nil), do: b
+
+  defp wire_add_field_offset(%{size: size} = b, slot, addr) do
+    wire_field(b, slot, 4, <<size + wire_pad_to(size, 4) + 4 - addr::little-32>>)
+  end
+
+  defp wire_end_table(%{current_object: {start, slots}} = b) do
+    b = wire_pre_align(b, 0, 4)
+    s_addr = b.size + 4
+
+    wire_write_table(
+      b,
+      [s_addr - start | wire_vt_offsets(:lists.keysort(1, slots), 4, s_addr)],
+      s_addr
+    )
+  end
+
+  defp wire_empty_table(%{current_object: nil} = b) do
+    b = wire_pre_align(b, 0, 4)
+    wire_write_table(b, [4], b.size + 4)
+  end
+
+  defp wire_write_table(b, vt, s_addr) do
+    case b.vtables do
+      %{^vt => v_addr} ->
+        b = %{
+          b
+          | bytes: [<<v_addr - s_addr::little-signed-32>> | b.bytes],
+            size: s_addr,
+            current_object: nil
+        }
+
+        {b, s_addr}
+
+      vtables ->
+        vt_size = length(vt) * 2 + 2
+        v_addr = s_addr + vt_size
+
+        b = %{
+          b
+          | bytes: [
+              <<vt_size::little-16>>,
+              wire_vt_bytes(vt),
+              <<vt_size::little-signed-32>> | b.bytes
+            ],
+            size: v_addr,
+            minalign: max(b.minalign, 2),
+            current_object: nil,
+            vtables: Map.put(vtables, vt, v_addr)
+        }
+
+        {b, s_addr}
+    end
+  end
+
+  defp wire_vt_offsets([{slot, addr} | rest], slot, s_addr),
+    do: [s_addr - addr | wire_vt_offsets(rest, slot + 2, s_addr)]
+
+  defp wire_vt_offsets([{slot, _addr} | _] = slots, next, s_addr) when slot > next,
+    do: [0 | wire_vt_offsets(slots, next + 2, s_addr)]
+
+  defp wire_vt_offsets([], _next, _s_addr), do: []
+
+  defp wire_vt_bytes([v | rest]),
+    do: [Bitwise.band(v, 0xFF), Bitwise.band(Bitwise.bsr(v, 8), 0xFF) | wire_vt_bytes(rest)]
+
+  defp wire_vt_bytes([]), do: []
 
   defp wire_finish(b, root_addr, opts) do
     file_id = Keyword.get(opts, :file_identifier)
@@ -3790,24 +1397,1272 @@ defmodule Arrow.Ipc.Flatbuf do
         if(size_prefix?, do: 4, else: 0)
 
     b = wire_pre_align(b, total, b.minalign)
-
-    b =
-      if file_id do
-        wire_push_raw(b, file_id)
-      else
-        b
-      end
-
-    uoff = b.size + 4 - root_addr
-    b = wire_push_raw(b, <<uoff::little-32>>)
-
-    b =
-      if size_prefix? do
-        wire_push_raw(b, <<b.size::little-32>>)
-      else
-        b
-      end
-
-    b
+    b = if file_id, do: wire_put(b, file_id), else: b
+    b = wire_put(b, <<b.size + 4 - root_addr::little-32>>)
+    if size_prefix?, do: wire_put(b, <<b.size::little-32>>), else: b
   end
+
+  defp table__decode_at(@tag_binary, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_binary_view, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_body_compression, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :LZ4_FRAME
+        o -> compression_type_from_value(wire_read_i8(buf, pos + o))
+      end
+
+    v1 =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> :BUFFER
+        o -> body_compression_method_from_value(wire_read_i8(buf, pos + o))
+      end
+
+    {%{codec: v0, method: v1}, budget}
+  end
+
+  defp table__decode_at(@tag_bool, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_date, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :MILLISECOND
+        o -> date_unit_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {%{unit: v0}, budget}
+  end
+
+  defp table__decode_at(@tag_decimal, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> 0
+        o -> wire_read_i32(buf, pos + o)
+      end
+
+    v1 =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> 0
+        o -> wire_read_i32(buf, pos + o)
+      end
+
+    v2 =
+      case wire_vt_slot(buf, vt, vs, 8) do
+        0 -> 128
+        o -> wire_read_i32(buf, pos + o)
+      end
+
+    {%{precision: v0, scale: v1, bitWidth: v2}, budget}
+  end
+
+  defp table__decode_at(@tag_dictionary_batch, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+    depth = depth - 1
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> 0
+        o -> wire_read_i64(buf, pos + o)
+      end
+
+    {v1, budget} =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 ->
+          {nil, budget}
+
+        o ->
+          table__decode_at(
+            @tag_record_batch,
+            buf,
+            wire_follow_uoffset(buf, pos + o),
+            depth,
+            budget
+          )
+      end
+
+    v2 =
+      case wire_vt_slot(buf, vt, vs, 8) do
+        0 -> false
+        o -> wire_read_bool(buf, pos + o)
+      end
+
+    {%{id: v0, data: v1, isDelta: v2}, budget}
+  end
+
+  defp table__decode_at(@tag_dictionary_encoding, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+    depth = depth - 1
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> 0
+        o -> wire_read_i64(buf, pos + o)
+      end
+
+    {v1, budget} =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> {nil, budget}
+        o -> table__decode_at(@tag_int, buf, wire_follow_uoffset(buf, pos + o), depth, budget)
+      end
+
+    v2 =
+      case wire_vt_slot(buf, vt, vs, 8) do
+        0 -> false
+        o -> wire_read_bool(buf, pos + o)
+      end
+
+    v3 =
+      case wire_vt_slot(buf, vt, vs, 10) do
+        0 -> :DenseArray
+        o -> dictionary_kind_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {%{id: v0, indexType: v1, isOrdered: v2, dictionaryKind: v3}, budget}
+  end
+
+  defp table__decode_at(@tag_duration, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :MILLISECOND
+        o -> time_unit_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {%{unit: v0}, budget}
+  end
+
+  defp table__decode_at(@tag_field, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+    depth = depth - 1
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> nil
+        o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
+      end
+
+    v1 =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> false
+        o -> wire_read_bool(buf, pos + o)
+      end
+
+    {v2, budget} =
+      case wire_vt_slot(buf, vt, vs, 8) do
+        0 ->
+          {nil, budget}
+
+        type_o ->
+          case wire_vt_slot(buf, vt, vs, 10) do
+            0 ->
+              {nil, budget}
+
+            value_o ->
+              type__decode_variant(
+                buf,
+                wire_read_u8(buf, pos + type_o),
+                wire_follow_uoffset(buf, pos + value_o),
+                depth,
+                budget
+              )
+          end
+      end
+
+    {v3, budget} =
+      case wire_vt_slot(buf, vt, vs, 12) do
+        0 ->
+          {nil, budget}
+
+        o ->
+          table__decode_at(
+            @tag_dictionary_encoding,
+            buf,
+            wire_follow_uoffset(buf, pos + o),
+            depth,
+            budget
+          )
+      end
+
+    {v4, budget} =
+      case wire_vt_slot(buf, vt, vs, 14) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 4)
+            table__decode_vec(@tag_field, buf, abs + 4, count, depth, budget, [])
+          end
+      end
+
+    {v5, budget} =
+      case wire_vt_slot(buf, vt, vs, 16) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 4)
+            table__decode_vec(@tag_key_value, buf, abs + 4, count, depth, budget, [])
+          end
+      end
+
+    {%{name: v0, nullable: v1, type: v2, dictionary: v3, children: v4, custom_metadata: v5},
+     budget}
+  end
+
+  defp table__decode_at(@tag_fixed_size_binary, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> 0
+        o -> wire_read_i32(buf, pos + o)
+      end
+
+    {%{byteWidth: v0}, budget}
+  end
+
+  defp table__decode_at(@tag_fixed_size_list, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> 0
+        o -> wire_read_i32(buf, pos + o)
+      end
+
+    {%{listSize: v0}, budget}
+  end
+
+  defp table__decode_at(@tag_floating_point, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :HALF
+        o -> precision_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {%{precision: v0}, budget}
+  end
+
+  defp table__decode_at(@tag_int, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> 0
+        o -> wire_read_i32(buf, pos + o)
+      end
+
+    v1 =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> false
+        o -> wire_read_bool(buf, pos + o)
+      end
+
+    {%{bitWidth: v0, is_signed: v1}, budget}
+  end
+
+  defp table__decode_at(@tag_interval, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :YEAR_MONTH
+        o -> interval_unit_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {%{unit: v0}, budget}
+  end
+
+  defp table__decode_at(@tag_key_value, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> nil
+        o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
+      end
+
+    v1 =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> nil
+        o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
+      end
+
+    {%{key: v0, value: v1}, budget}
+  end
+
+  defp table__decode_at(@tag_large_binary, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_large_list, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_large_list_view, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_large_utf8, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_list, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_list_view, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_map, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> false
+        o -> wire_read_bool(buf, pos + o)
+      end
+
+    {%{keysSorted: v0}, budget}
+  end
+
+  defp table__decode_at(@tag_message, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+    depth = depth - 1
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :V1
+        o -> metadata_version_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {v1, budget} =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 ->
+          {nil, budget}
+
+        type_o ->
+          case wire_vt_slot(buf, vt, vs, 8) do
+            0 ->
+              {nil, budget}
+
+            value_o ->
+              message_header__decode_variant(
+                buf,
+                wire_read_u8(buf, pos + type_o),
+                wire_follow_uoffset(buf, pos + value_o),
+                depth,
+                budget
+              )
+          end
+      end
+
+    v2 =
+      case wire_vt_slot(buf, vt, vs, 10) do
+        0 -> 0
+        o -> wire_read_i64(buf, pos + o)
+      end
+
+    {v3, budget} =
+      case wire_vt_slot(buf, vt, vs, 12) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 4)
+            table__decode_vec(@tag_key_value, buf, abs + 4, count, depth, budget, [])
+          end
+      end
+
+    {%{version: v0, header: v1, bodyLength: v2, custom_metadata: v3}, budget}
+  end
+
+  defp table__decode_at(@tag_null, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_record_batch, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+    depth = depth - 1
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> 0
+        o -> wire_read_i64(buf, pos + o)
+      end
+
+    {v1, budget} =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 16)
+            {field_node__decode_vec(binary_part(buf, abs + 4, count * 16)), budget}
+          end
+      end
+
+    {v2, budget} =
+      case wire_vt_slot(buf, vt, vs, 8) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 16)
+            {buffer__decode_vec(binary_part(buf, abs + 4, count * 16)), budget}
+          end
+      end
+
+    {v3, budget} =
+      case wire_vt_slot(buf, vt, vs, 10) do
+        0 ->
+          {nil, budget}
+
+        o ->
+          table__decode_at(
+            @tag_body_compression,
+            buf,
+            wire_follow_uoffset(buf, pos + o),
+            depth,
+            budget
+          )
+      end
+
+    {v4, budget} =
+      case wire_vt_slot(buf, vt, vs, 12) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 8)
+            {wire_vec_i64(binary_part(buf, abs + 4, count * 8)), budget}
+          end
+      end
+
+    {%{length: v0, nodes: v1, buffers: v2, compression: v3, variadicBufferCounts: v4}, budget}
+  end
+
+  defp table__decode_at(@tag_run_end_encoded, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_schema, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+    depth = depth - 1
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :Little
+        o -> endianness_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {v1, budget} =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 4)
+            table__decode_vec(@tag_field, buf, abs + 4, count, depth, budget, [])
+          end
+      end
+
+    {v2, budget} =
+      case wire_vt_slot(buf, vt, vs, 8) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 4)
+            table__decode_vec(@tag_key_value, buf, abs + 4, count, depth, budget, [])
+          end
+      end
+
+    {v3, budget} =
+      case wire_vt_slot(buf, vt, vs, 10) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 8)
+
+            {Enum.map(wire_vec_i64(binary_part(buf, abs + 4, count * 8)), &feature_from_value/1),
+             budget}
+          end
+      end
+
+    {%{endianness: v0, fields: v1, custom_metadata: v2, features: v3}, budget}
+  end
+
+  defp table__decode_at(@tag_struct_, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_time, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :MILLISECOND
+        o -> time_unit_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    v1 =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> 32
+        o -> wire_read_i32(buf, pos + o)
+      end
+
+    {%{unit: v0, bitWidth: v1}, budget}
+  end
+
+  defp table__decode_at(@tag_timestamp, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :SECOND
+        o -> time_unit_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    v1 =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> nil
+        o -> wire_read_string_at(buf, wire_follow_uoffset(buf, pos + o))
+      end
+
+    {%{unit: v0, timezone: v1}, budget}
+  end
+
+  defp table__decode_at(@tag_union, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :Sparse
+        o -> union_mode_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {v1, budget} =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 4)
+            {wire_vec_i32(binary_part(buf, abs + 4, count * 4)), budget}
+          end
+      end
+
+    {%{mode: v0, typeIds: v1}, budget}
+  end
+
+  defp table__decode_at(@tag_utf8, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_utf8_view, _buf, _pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+
+    {%{}, budget}
+  end
+
+  defp table__decode_at(@tag_footer, buf, pos, depth, budget) do
+    budget = wire_charge_table(depth, budget)
+    vt = pos - wire_read_i32(buf, pos)
+    vs = wire_read_u16(buf, vt)
+    depth = depth - 1
+
+    v0 =
+      case wire_vt_slot(buf, vt, vs, 4) do
+        0 -> :V1
+        o -> metadata_version_from_value(wire_read_i16(buf, pos + o))
+      end
+
+    {v1, budget} =
+      case wire_vt_slot(buf, vt, vs, 6) do
+        0 -> {nil, budget}
+        o -> table__decode_at(@tag_schema, buf, wire_follow_uoffset(buf, pos + o), depth, budget)
+      end
+
+    {v2, budget} =
+      case wire_vt_slot(buf, vt, vs, 8) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 24)
+            {block__decode_vec(binary_part(buf, abs + 4, count * 24)), budget}
+          end
+      end
+
+    {v3, budget} =
+      case wire_vt_slot(buf, vt, vs, 10) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 24)
+            {block__decode_vec(binary_part(buf, abs + 4, count * 24)), budget}
+          end
+      end
+
+    {v4, budget} =
+      case wire_vt_slot(buf, vt, vs, 12) do
+        0 ->
+          {[], budget}
+
+        o ->
+          abs = wire_follow_uoffset(buf, pos + o)
+          count = wire_read_vector_count(buf, abs)
+
+          if count == 0 do
+            {[], budget}
+          else
+            budget = wire_charge(budget, count * 4)
+            table__decode_vec(@tag_key_value, buf, abs + 4, count, depth, budget, [])
+          end
+      end
+
+    {%{version: v0, schema: v1, dictionaries: v2, recordBatches: v3, custom_metadata: v4}, budget}
+  end
+
+  defp table__build(@tag_binary, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_binary_view, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_body_compression, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+
+    b =
+      case Map.get(value, :method, :BUFFER) do
+        nil -> throw({:invalid_scalar, :method, :i8, nil})
+        v -> wire_add_i8(b, 6, body_compression_method_value(v), 0)
+      end
+
+    b =
+      case Map.get(value, :codec, :LZ4_FRAME) do
+        nil -> throw({:invalid_scalar, :codec, :i8, nil})
+        v -> wire_add_i8(b, 4, compression_type_value(v), 0)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_bool, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_date, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+
+    b =
+      case Map.get(value, :unit, :MILLISECOND) do
+        nil -> throw({:invalid_scalar, :unit, :i16, nil})
+        v -> wire_add_i16(b, 4, date_unit_value(v), 1)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_decimal, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+    b = wire_add_i32(b, 8, wire_check_i32(Map.get(value, :bitWidth, 128), :bitWidth), 128)
+    b = wire_add_i32(b, 6, wire_check_i32(Map.get(value, :scale, 0), :scale), 0)
+    b = wire_add_i32(b, 4, wire_check_i32(Map.get(value, :precision, 0), :precision), 0)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_dictionary_batch, builder, value) when is_map(value) do
+    b = builder
+
+    {b, addr_data} =
+      case Map.get(value, :data) do
+        nil -> {b, nil}
+        v -> table__build(@tag_record_batch, b, v)
+      end
+
+    b = wire_start_table(b)
+    b = wire_add_bool(b, 8, wire_check_bool(Map.get(value, :isDelta, false), :isDelta), false)
+    b = wire_add_field_offset(b, 6, addr_data)
+    b = wire_add_i64(b, 4, wire_check_i64(Map.get(value, :id, 0), :id), 0)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_dictionary_encoding, builder, value) when is_map(value) do
+    b = builder
+
+    {b, addr_indexType} =
+      case Map.get(value, :indexType) do
+        nil -> {b, nil}
+        v -> table__build(@tag_int, b, v)
+      end
+
+    b = wire_start_table(b)
+
+    b =
+      case Map.get(value, :dictionaryKind, :DenseArray) do
+        nil -> throw({:invalid_scalar, :dictionaryKind, :i16, nil})
+        v -> wire_add_i16(b, 10, dictionary_kind_value(v), 0)
+      end
+
+    b = wire_add_bool(b, 8, wire_check_bool(Map.get(value, :isOrdered, false), :isOrdered), false)
+    b = wire_add_field_offset(b, 6, addr_indexType)
+    b = wire_add_i64(b, 4, wire_check_i64(Map.get(value, :id, 0), :id), 0)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_duration, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+
+    b =
+      case Map.get(value, :unit, :MILLISECOND) do
+        nil -> throw({:invalid_scalar, :unit, :i16, nil})
+        v -> wire_add_i16(b, 4, time_unit_value(v), 1)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_field, builder, value) when is_map(value) do
+    b = builder
+
+    {b, addr_name} =
+      case Map.get(value, :name) do
+        nil -> {b, nil}
+        s when is_binary(s) -> wire_create_string(b, s)
+      end
+
+    {b, disc_type, addr_type} =
+      case Map.get(value, :type) do
+        nil ->
+          {b, 0, nil}
+
+        {variant_atom, variant_value} ->
+          {b2, addr} = type__build_variant(b, variant_atom, variant_value)
+          {b2, type__discriminator(variant_atom), addr}
+      end
+
+    {b, addr_dictionary} =
+      case Map.get(value, :dictionary) do
+        nil -> {b, nil}
+        v -> table__build(@tag_dictionary_encoding, b, v)
+      end
+
+    {b, addr_children} =
+      case Map.get(value, :children) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          list = list
+          {b, addrs} = table__build_vec(@tag_field, b, list, [])
+          wire_offset_vector(b, addrs)
+      end
+
+    {b, addr_custom_metadata} =
+      case Map.get(value, :custom_metadata) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          list = list
+          {b, addrs} = table__build_vec(@tag_key_value, b, list, [])
+          wire_offset_vector(b, addrs)
+      end
+
+    b = wire_start_table(b)
+    b = wire_add_field_offset(b, 16, addr_custom_metadata)
+    b = wire_add_field_offset(b, 14, addr_children)
+    b = wire_add_field_offset(b, 12, addr_dictionary)
+    b = wire_add_field_offset(b, 10, addr_type)
+    b = wire_add_u8(b, 8, disc_type, 0)
+    b = wire_add_bool(b, 6, wire_check_bool(Map.get(value, :nullable, false), :nullable), false)
+    b = wire_add_field_offset(b, 4, addr_name)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_fixed_size_binary, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+    b = wire_add_i32(b, 4, wire_check_i32(Map.get(value, :byteWidth, 0), :byteWidth), 0)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_fixed_size_list, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+    b = wire_add_i32(b, 4, wire_check_i32(Map.get(value, :listSize, 0), :listSize), 0)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_floating_point, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+
+    b =
+      case Map.get(value, :precision, :HALF) do
+        nil -> throw({:invalid_scalar, :precision, :i16, nil})
+        v -> wire_add_i16(b, 4, precision_value(v), 0)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_int, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+    b = wire_add_bool(b, 6, wire_check_bool(Map.get(value, :is_signed, false), :is_signed), false)
+    b = wire_add_i32(b, 4, wire_check_i32(Map.get(value, :bitWidth, 0), :bitWidth), 0)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_interval, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+
+    b =
+      case Map.get(value, :unit, :YEAR_MONTH) do
+        nil -> throw({:invalid_scalar, :unit, :i16, nil})
+        v -> wire_add_i16(b, 4, interval_unit_value(v), 0)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_key_value, builder, value) when is_map(value) do
+    b = builder
+
+    {b, addr_key} =
+      case Map.get(value, :key) do
+        nil -> {b, nil}
+        s when is_binary(s) -> wire_create_string(b, s)
+      end
+
+    {b, addr_value} =
+      case Map.get(value, :value) do
+        nil -> {b, nil}
+        s when is_binary(s) -> wire_create_string(b, s)
+      end
+
+    b = wire_start_table(b)
+    b = wire_add_field_offset(b, 6, addr_value)
+    b = wire_add_field_offset(b, 4, addr_key)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_large_binary, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_large_list, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_large_list_view, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_large_utf8, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_list, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_list_view, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_map, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+
+    b =
+      wire_add_bool(b, 4, wire_check_bool(Map.get(value, :keysSorted, false), :keysSorted), false)
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_null, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_record_batch, builder, value) when is_map(value) do
+    b = builder
+
+    {b, addr_nodes} =
+      case Map.get(value, :nodes) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          wire_create_vector(b, field_node__encode_vec(list), length(list), 16, 8)
+      end
+
+    {b, addr_buffers} =
+      case Map.get(value, :buffers) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          wire_create_vector(b, buffer__encode_vec(list), length(list), 16, 8)
+      end
+
+    {b, addr_compression} =
+      case Map.get(value, :compression) do
+        nil -> {b, nil}
+        v -> table__build(@tag_body_compression, b, v)
+      end
+
+    {b, addr_variadicBufferCounts} =
+      case Map.get(value, :variadicBufferCounts) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          wire_create_vector(
+            b,
+            wire_pack_i64(list, :variadicBufferCounts, <<>>),
+            length(list),
+            8,
+            8
+          )
+      end
+
+    b = wire_start_table(b)
+    b = wire_add_field_offset(b, 12, addr_variadicBufferCounts)
+    b = wire_add_field_offset(b, 10, addr_compression)
+    b = wire_add_field_offset(b, 8, addr_buffers)
+    b = wire_add_field_offset(b, 6, addr_nodes)
+    b = wire_add_i64(b, 4, wire_check_i64(Map.get(value, :length, 0), :length), 0)
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_run_end_encoded, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_schema, builder, value) when is_map(value) do
+    b = builder
+
+    {b, addr_fields} =
+      case Map.get(value, :fields) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          list = list
+          {b, addrs} = table__build_vec(@tag_field, b, list, [])
+          wire_offset_vector(b, addrs)
+      end
+
+    {b, addr_custom_metadata} =
+      case Map.get(value, :custom_metadata) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          list = list
+          {b, addrs} = table__build_vec(@tag_key_value, b, list, [])
+          wire_offset_vector(b, addrs)
+      end
+
+    {b, addr_features} =
+      case Map.get(value, :features) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          wire_create_vector(
+            b,
+            wire_pack_i64(Enum.map(list, &feature_value/1), :features, <<>>),
+            length(list),
+            8,
+            8
+          )
+      end
+
+    b = wire_start_table(b)
+    b = wire_add_field_offset(b, 10, addr_features)
+    b = wire_add_field_offset(b, 8, addr_custom_metadata)
+    b = wire_add_field_offset(b, 6, addr_fields)
+
+    b =
+      case Map.get(value, :endianness, :Little) do
+        nil -> throw({:invalid_scalar, :endianness, :i16, nil})
+        v -> wire_add_i16(b, 4, endianness_value(v), 0)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_struct_, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_time, builder, value) when is_map(value) do
+    b = builder
+    b = wire_start_table(b)
+    b = wire_add_i32(b, 6, wire_check_i32(Map.get(value, :bitWidth, 32), :bitWidth), 32)
+
+    b =
+      case Map.get(value, :unit, :MILLISECOND) do
+        nil -> throw({:invalid_scalar, :unit, :i16, nil})
+        v -> wire_add_i16(b, 4, time_unit_value(v), 1)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_timestamp, builder, value) when is_map(value) do
+    b = builder
+
+    {b, addr_timezone} =
+      case Map.get(value, :timezone) do
+        nil -> {b, nil}
+        s when is_binary(s) -> wire_create_string(b, s)
+      end
+
+    b = wire_start_table(b)
+    b = wire_add_field_offset(b, 6, addr_timezone)
+
+    b =
+      case Map.get(value, :unit, :SECOND) do
+        nil -> throw({:invalid_scalar, :unit, :i16, nil})
+        v -> wire_add_i16(b, 4, time_unit_value(v), 0)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_union, builder, value) when is_map(value) do
+    b = builder
+
+    {b, addr_typeIds} =
+      case Map.get(value, :typeIds) do
+        nil ->
+          {b, nil}
+
+        list when is_list(list) ->
+          wire_create_vector(b, wire_pack_i32(list, :typeIds, <<>>), length(list), 4, 4)
+      end
+
+    b = wire_start_table(b)
+    b = wire_add_field_offset(b, 6, addr_typeIds)
+
+    b =
+      case Map.get(value, :mode, :Sparse) do
+        nil -> throw({:invalid_scalar, :mode, :i16, nil})
+        v -> wire_add_i16(b, 4, union_mode_value(v), 0)
+      end
+
+    wire_end_table(b)
+  end
+
+  defp table__build(@tag_utf8, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__build(@tag_utf8_view, builder, value) when is_map(value) do
+    wire_empty_table(builder)
+  end
+
+  defp table__decode_vec(@tag_field, _buf, _pos, 0, _depth, budget, acc),
+    do: {:lists.reverse(acc), budget}
+
+  defp table__decode_vec(@tag_field, buf, pos, count, depth, budget, acc) do
+    {value, budget} =
+      table__decode_at(@tag_field, buf, wire_follow_uoffset(buf, pos), depth, budget)
+
+    table__decode_vec(@tag_field, buf, pos + 4, count - 1, depth, budget, [value | acc])
+  end
+
+  defp table__decode_vec(@tag_key_value, _buf, _pos, 0, _depth, budget, acc),
+    do: {:lists.reverse(acc), budget}
+
+  defp table__decode_vec(@tag_key_value, buf, pos, count, depth, budget, acc) do
+    {value, budget} =
+      table__decode_at(@tag_key_value, buf, wire_follow_uoffset(buf, pos), depth, budget)
+
+    table__decode_vec(@tag_key_value, buf, pos + 4, count - 1, depth, budget, [value | acc])
+  end
+
+  defp table__build_vec(@tag_field, b, [item | rest], addrs) do
+    {b, addr} = table__build(@tag_field, b, item)
+    table__build_vec(@tag_field, b, rest, [addr | addrs])
+  end
+
+  defp table__build_vec(@tag_field, b, [], addrs), do: {b, addrs}
+
+  defp table__build_vec(@tag_key_value, b, [item | rest], addrs) do
+    {b, addr} = table__build(@tag_key_value, b, item)
+    table__build_vec(@tag_key_value, b, rest, [addr | addrs])
+  end
+
+  defp table__build_vec(@tag_key_value, b, [], addrs), do: {b, addrs}
 end

@@ -65,6 +65,34 @@ defmodule Mix.Tasks.Arrow.ConvertTest do
     end
   end
 
+  @tag :tmp_dir
+  test "--compression compresses the output, and without it the output is plain", %{tmp_dir: tmp} do
+    # 60,000 rows that pyarrow compressed with LZ4.
+    golden = Path.expand("../../golden/compressed_big_lz4.arrow", __DIR__)
+    {:ok, expected} = golden |> File.read!() |> IpcFile.decode()
+
+    plain = Path.join(tmp, "plain.arrows")
+    convert([golden, plain])
+    assert File.stat!(plain).size > 100 * File.stat!(golden).size
+    assert plain |> File.read!() |> Arrow.Ipc.Stream.decode() == {:ok, expected}
+
+    codecs = if Arrow.Ipc.Compression.zstd_available?(), do: ["lz4", "zstd"], else: ["lz4"]
+
+    for codec <- codecs,
+        {to, decode} <- [{"file", &IpcFile.decode/1}, {"stream", &Arrow.Ipc.Stream.decode/1}] do
+      out = Path.join(tmp, "#{codec}.#{to}")
+      convert([plain, out, "--to", to, "--compression", codec])
+      assert File.stat!(out).size < div(File.stat!(plain).size, 20)
+      assert decode.(File.read!(out)) == {:ok, expected}
+    end
+
+    assert_raise Mix.Error, ~r/--compression must be/, fn ->
+      Mix.Task.rerun("arrow.convert", [plain, Path.join(tmp, "out"), "--compression", "gzip"])
+    end
+
+    refute File.exists?(Path.join(tmp, "out"))
+  end
+
   test "missing arguments raise usage" do
     assert_raise Mix.Error, ~r/usage:/, fn ->
       Mix.Task.rerun("arrow.convert", [@golden_arrow])

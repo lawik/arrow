@@ -22,6 +22,7 @@ defmodule Arrow.MixProject do
     priv/fbs/Tensor.fbs priv/fbs/SparseTensor.fbs
     --out lib
     --single-module Arrow.Ipc.Flatbuf --root Message --root Footer
+    --exclude Tensor --exclude SparseTensor
     --no-json --no-verify --no-moduledoc
   )
 
@@ -132,7 +133,7 @@ defmodule Arrow.MixProject do
       # as soon as flatbuf 0.2.0 is published.
       {:flatbuf,
        github: "lawik/flatbuf",
-       ref: "88c440192c68682e8b34d1ca8651d64d768d3c40",
+       ref: "b487d28d9bde10bede21afe9f9174fe095a11b09",
        only: [:dev],
        runtime: false}
     ]

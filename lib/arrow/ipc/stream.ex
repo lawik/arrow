@@ -44,11 +44,12 @@ defmodule Arrow.Ipc.Stream do
 
   ## Whole streams
 
-  `encode/3` and `decode/2` work on a complete stream held in memory.
-  `encode_to_iodata/3` returns the same bytes as iodata that references
+  `encode/4` and `decode/2` work on a complete stream held in memory.
+  `encode_to_iodata/4` returns the same bytes as iodata that references
   the batches' own buffers — hand it to `:gen_tcp.send/2` or
-  `File.write/2` as is; nothing is copied. `encode/3` flattens it, which
-  is exactly one copy of the output.
+  `File.write/2` as is; nothing is copied. `encode/4` flattens it, which
+  is exactly one copy of the output. (With `:compression` the bodies are
+  new, smaller binaries instead of references; see "Compression".)
 
   ### Dictionary replacement in `decode/2`
 
@@ -79,7 +80,7 @@ defmodule Arrow.Ipc.Stream do
 
   `stream!/2` turns any enumerable of binaries — `File.stream!/2`, a
   `Stream.resource/3` around a socket — into a lazy enumerable of the
-  events described below, and `encode_stream/3` turns an enumerable of
+  events described below, and `encode_stream/4` turns an enumerable of
   record batches into a lazy enumerable of frames. Both hold one message
   at a time:
 
@@ -139,8 +140,15 @@ defmodule Arrow.Ipc.Stream do
 
   A delta is the exception to "nothing else": it is appended to its
   dictionary, which makes a new array (`Arrow.Array.concat/1`) — a copy
-  of the whole dictionary for every delta. A stream of many small deltas
-  to a large dictionary costs accordingly.
+  of the whole dictionary for every delta, since every event carries the
+  dictionary as one flat array and the ones handed out before must not
+  change. A stream of many small deltas to a large dictionary costs
+  accordingly, in time and, for a caller that keeps the events, in
+  memory: every `{:dictionary, ...}` event and every registry is a
+  dictionary of its own. With input from a peer that is not trusted,
+  `:max_message_size` and `:max_rows` are what bound the size of a
+  dictionary, and so the cost of a delta. `decode/2`, which returns one
+  registry for the whole stream, joins a dictionary and its deltas once.
 
   ## Memory: decoded buffers are sub-binaries
 
@@ -162,7 +170,24 @@ defmodule Arrow.Ipc.Stream do
   `ZSTD` (per buffer, as Arrow defines it) are decompressed on reading;
   the arrays come out exactly as from an uncompressed stream. LZ4 is
   implemented here; ZSTD uses the `:zstd` module of OTP 28 and is an
-  `:unsupported` error on older releases. The encoders do not compress.
+  `:unsupported` error on older releases.
+
+  Every encoder takes `compression: :lz4_frame | :zstd` and compresses
+  the bodies it writes that way; `:compression_level` sets the ZSTD
+  level. `:zstd` raises `ArgumentError` on an OTP release older than 28,
+  where the option is given.
+
+      Arrow.Ipc.Stream.encode(schema, batches, compression: :lz4_frame)
+      Arrow.Ipc.Stream.writer(schema, dictionaries, compression: :zstd, compression_level: 3)
+
+  Compression is decided per message. A body that does not get smaller —
+  a batch of a few rows, data that is compressed already — is written
+  plain, exactly as without the option, so a stream may mix compressed
+  and plain messages (every reader handles that). Within a compressed
+  body, a buffer that does not shrink is stored as it is. Compressing
+  trades the encoder's "nothing is copied" for smaller output: the body
+  is built anew, one buffer at a time, so the peak is the batch plus its
+  compressed body.
 
   Decompression allocates the uncompressed body, which can be far larger
   than the message that carries it (ZSTD turns a few bytes into 128 KiB).
@@ -246,6 +271,15 @@ defmodule Arrow.Ipc.Stream do
           | {:max_message_size, pos_integer() | :infinity}
           | {:copy, boolean()}
 
+  @typedoc """
+  An option of every encoder: the codec record batch and dictionary
+  bodies are compressed with (`nil`, the default, for none) and the ZSTD
+  compression level. See "Compression" in the module documentation.
+  """
+  @type encode_option ::
+          {:compression, :lz4_frame | :zstd | nil}
+          | {:compression_level, integer() | nil}
+
   @typedoc "What `feed/2` yields, see the module documentation."
   @type event ::
           {:schema, Arrow.schema()}
@@ -265,9 +299,9 @@ defmodule Arrow.Ipc.Stream do
         }
 
   @typedoc """
-  The state of an incremental writer, see `writer/2`. It holds the schema
-  and the ids of the dictionaries written, and no data. Its keys are
-  private.
+  The state of an incremental writer, see `writer/3`. It holds the
+  schema, the options and the ids of the dictionaries written, and no
+  data. Its keys are private.
   """
   @type writer :: %{optional(atom()) => term()}
 
@@ -282,18 +316,40 @@ defmodule Arrow.Ipc.Stream do
   The iodata references the buffers of `batches` and `dictionaries`
   directly; no buffer is copied.
 
+  Options (`t:encode_option/0`): `:compression` and `:compression_level`,
+  see "Compression" in the module documentation. A stream without
+  dictionaries can be given the options as the third argument:
+  `encode_to_iodata(schema, batches, compression: :lz4_frame)`.
+
   Raises `ArgumentError` when a batch has another schema than `schema`,
-  when a batch or dictionary does not pass `Arrow.validate/2`, or when
-  the registry does not hold exactly the dictionary ids the schema uses.
+  when a batch or dictionary does not pass `Arrow.validate/2`, when the
+  registry does not hold exactly the dictionary ids the schema uses, and
+  for an option that is invalid or (`:zstd` before OTP 28) not available.
   """
-  @spec encode_to_iodata(Arrow.schema(), [Arrow.record_batch()], dictionaries()) :: iodata()
-  def encode_to_iodata(%{fields: _, metadata: _} = schema, batches, dictionaries \\ %{})
-      when is_list(batches) and is_map(dictionaries) do
-    [head_frames(schema, dictionaries), Enum.map(batches, &batch_frame(&1, schema)), eos()]
+  @spec encode_to_iodata(
+          Arrow.schema(),
+          [Arrow.record_batch()],
+          dictionaries() | [encode_option()],
+          [encode_option()]
+        ) :: iodata()
+  def encode_to_iodata(
+        %{fields: _, metadata: _} = schema,
+        batches,
+        dictionaries \\ %{},
+        opts \\ []
+      )
+      when is_list(batches) do
+    {dictionaries, opts} = encode_args!(dictionaries, opts)
+
+    [
+      head_frames(schema, dictionaries, opts),
+      Enum.map(batches, &batch_frame(&1, schema, opts)),
+      eos()
+    ]
   end
 
   @doc """
-  The lazy form of `encode_to_iodata/3`: `batches` is any enumerable of
+  The lazy form of `encode_to_iodata/4`: `batches` is any enumerable of
   record batches, and the result is a lazy enumerable of the stream's
   frames — the Schema message, one message per dictionary, one per batch,
   and the end-of-stream marker — each of them iodata.
@@ -309,53 +365,65 @@ defmodule Arrow.Ipc.Stream do
       |> Arrow.Ipc.Stream.encode_stream(batches)
       |> Enum.each(&:gen_tcp.send(socket, &1))
 
-  The schema and the dictionaries are checked when this function is
-  called, and it raises `ArgumentError` as `encode_to_iodata/3` does.
-  Enumerating the result raises `ArgumentError` at a batch that has
-  another schema or does not pass `Arrow.validate/2`; the frames before
-  it have been produced by then.
+  The schema, the dictionaries and the options (those of
+  `encode_to_iodata/4`, given the same way) are checked when this
+  function is called, and it raises `ArgumentError` as
+  `encode_to_iodata/4` does. Enumerating the result raises
+  `ArgumentError` at a batch that has another schema or does not pass
+  `Arrow.validate/2`; the frames before it have been produced by then.
 
   Every batch uses the dictionaries given here. To replace or extend a
-  dictionary between batches, use a `writer/2`.
+  dictionary between batches, use a `writer/3`.
   """
-  @spec encode_stream(Arrow.schema(), Enumerable.t(Arrow.record_batch()), dictionaries()) ::
-          Enumerable.t(iodata())
-  def encode_stream(%{fields: _, metadata: _} = schema, batches, dictionaries \\ %{})
-      when is_map(dictionaries) do
+  @spec encode_stream(
+          Arrow.schema(),
+          Enumerable.t(Arrow.record_batch()),
+          dictionaries() | [encode_option()],
+          [encode_option()]
+        ) :: Enumerable.t(iodata())
+  def encode_stream(%{fields: _, metadata: _} = schema, batches, dictionaries \\ %{}, opts \\ []) do
+    {dictionaries, opts} = encode_args!(dictionaries, opts)
+
     Stream.concat([
-      head_frames(schema, dictionaries),
-      Stream.map(batches, &batch_frame(&1, schema)),
+      head_frames(schema, dictionaries, opts),
+      Stream.map(batches, &batch_frame(&1, schema, opts)),
       [eos()]
     ])
   end
 
-  # The Schema frame and one frame per dictionary, in id order.
-  defp head_frames(schema, dictionaries) do
+  # The Schema frame and one frame per dictionary, in id order. `opts`
+  # have been through Body.encode_options!/1, here and below.
+  defp head_frames(schema, dictionaries, opts) do
     validate_dictionaries!(schema, dictionaries)
     {schema_frame, _meta_len} = schema_message_frame(schema)
 
     dictionary_frames =
       for {id, array} <- Enum.sort_by(dictionaries, &elem(&1, 0)) do
-        {frame, _meta_len, _body_len} = dictionary_batch_message_frame(id, array, schema)
+        {frame, _meta_len, _body_len} = dictionary_frame(id, array, schema, false, opts)
         frame
       end
 
     [schema_frame | dictionary_frames]
   end
 
-  defp batch_frame(batch, schema) do
+  defp batch_frame(batch, schema, opts) do
     check_batch_schema!(batch, schema)
-    {frame, _meta_len, _body_len} = record_batch_message_frame(batch)
+    {frame, _meta_len, _body_len} = record_batch_frame(batch, opts)
     frame
   end
 
   @doc """
-  Like `encode_to_iodata/3`, flattened into a binary. This is the only
-  copy of the data the encoder makes.
+  Like `encode_to_iodata/4`, flattened into a binary. Without
+  compression this is the only copy of the data the encoder makes.
   """
-  @spec encode(Arrow.schema(), [Arrow.record_batch()], dictionaries()) :: binary()
-  def encode(schema, batches, dictionaries \\ %{}),
-    do: IO.iodata_to_binary(encode_to_iodata(schema, batches, dictionaries))
+  @spec encode(
+          Arrow.schema(),
+          [Arrow.record_batch()],
+          dictionaries() | [encode_option()],
+          [encode_option()]
+        ) :: binary()
+  def encode(schema, batches, dictionaries \\ %{}, opts \\ []),
+    do: IO.iodata_to_binary(encode_to_iodata(schema, batches, dictionaries, opts))
 
   @doc """
   Parses a complete Arrow IPC stream binary into `{:ok, %{schema:,
@@ -377,9 +445,12 @@ defmodule Arrow.Ipc.Stream do
   @spec decode(binary(), [decode_option()]) ::
           {:ok, payload()} | {:error, Arrow.DecodeError.t()}
   def decode(binary, opts \\ []) when is_binary(binary) do
-    decoder = decoder(Keyword.put_new(opts, :max_message_size, :infinity))
+    # A delta is not joined to its dictionary as it is read, as the
+    # incremental decoder has to: the pieces are collected and joined
+    # once, at the end.
+    decoder = %{decoder(Keyword.put_new(opts, :max_message_size, :infinity)) | join_deltas: false}
 
-    with {:ok, events, decoder} <- feed(decoder, binary),
+    with {:ok, events, decoder} <- feed_events(decoder, binary),
          :ok <- finish(decoder) do
       # What the search for a dictionary that only grew may cost, in
       # slots compared: see prefix?/4.
@@ -453,6 +524,7 @@ defmodule Arrow.Ipc.Stream do
       pending_size: 0,
       need: 4,
       message: nil,
+      join_deltas: true,
       max_message_size: opts[:max_message_size],
       body_opts: opts
     }
@@ -465,8 +537,14 @@ defmodule Arrow.Ipc.Stream do
   """
   @spec feed(decoder(), binary()) ::
           {:ok, [event()], decoder()} | {:error, Arrow.DecodeError.t()}
-  def feed(%{status: :open, pending_size: size, need: need} = decoder, chunk)
-      when is_binary(chunk) do
+  def feed(decoder, chunk) when is_binary(chunk), do: feed_events(decoder, chunk)
+
+  # feed/2, and for decode/2 — whose decoder does not join deltas — also
+  # `{:delta, id, new_values}` events.
+  @spec feed_events(decoder(), binary()) ::
+          {:ok, [event() | {:delta, non_neg_integer(), Arrow.Array.t()}], decoder()}
+          | {:error, Arrow.DecodeError.t()}
+  defp feed_events(%{status: :open, pending_size: size, need: need} = decoder, chunk) do
     cond do
       size + byte_size(chunk) < need ->
         {:ok, [],
@@ -480,8 +558,8 @@ defmodule Arrow.Ipc.Stream do
     end
   end
 
-  def feed(%{status: :done} = decoder, chunk) when is_binary(chunk), do: {:ok, [], decoder}
-  def feed(%{status: {:failed, error}}, chunk) when is_binary(chunk), do: {:error, error}
+  defp feed_events(%{status: :done} = decoder, _chunk), do: {:ok, [], decoder}
+  defp feed_events(%{status: {:failed, error}}, _chunk), do: {:error, error}
 
   @doc """
   Tells the decoder its source is exhausted. Returns `:ok` when the stream
@@ -489,13 +567,15 @@ defmodule Arrow.Ipc.Stream do
   an end-of-stream marker), and the error otherwise — including an error
   `feed/2` held back to deliver the events before it.
 
-  Given a `writer/2` instead, ends the stream being written: returns its
+  Given a `writer/3` instead, ends the stream being written: returns its
   last bytes, the end-of-stream marker (`eos/0`), mirroring
-  `Arrow.Ipc.File.finish/1`.
+  `Arrow.Ipc.File.finish/1`. The two are told apart by their keys, which
+  never coincide: what `decoder/1` returns is always taken for a decoder
+  and what `writer/3` returns for a writer.
   """
   @spec finish(decoder()) :: :ok | {:error, Arrow.DecodeError.t()}
   @spec finish(writer()) :: iodata()
-  def finish(%{missing: _, written: _}), do: eos()
+  def finish(%{missing: _, written: written}) when is_list(written), do: eos()
   def finish(%{status: {:failed, error}}), do: {:error, error}
   def finish(%{status: :open, schema: nil}), do: malformed("stream ended before Schema message")
   def finish(%{status: :open, pending_size: 0}), do: :ok
@@ -555,11 +635,20 @@ defmodule Arrow.Ipc.Stream do
       fn -> decoder end,
       fn chunk, decoder ->
         case feed(decoder, chunk) do
-          # The marker stops the stream below before another chunk is
-          # asked for.
-          {:ok, events, %{status: :done} = decoder} -> {events ++ [:"$stop"], decoder}
-          {:ok, events, decoder} -> {events, decoder}
-          {:error, error} -> raise error
+          # The end-of-stream marker, or an error after the events of
+          # this chunk: the stream is ended below, before another chunk
+          # is asked for (the source may block, or never end).
+          {:ok, events, %{status: :done} = decoder} ->
+            {events ++ [:"$stop"], decoder}
+
+          {:ok, events, %{status: {:failed, error}} = decoder} ->
+            {events ++ [{:"$raise", error}], decoder}
+
+          {:ok, events, decoder} ->
+            {events, decoder}
+
+          {:error, error} ->
+            raise error
         end
       end,
       fn decoder ->
@@ -570,7 +659,11 @@ defmodule Arrow.Ipc.Stream do
       end,
       fn _decoder -> :ok end
     )
-    |> Stream.take_while(&(&1 != :"$stop"))
+    |> Stream.transform(nil, fn
+      :"$stop", acc -> {:halt, acc}
+      {:"$raise", error}, _acc -> raise error
+      event, acc -> {[event], acc}
+    end)
   end
 
   ## ---------------------------------------------------------------------
@@ -588,21 +681,28 @@ defmodule Arrow.Ipc.Stream do
       tail = Arrow.Ipc.Stream.finish(writer)
 
   Each call returns iodata to send or append, in order, and the new
-  writer. This is `Arrow.Ipc.File.writer/2` for streams: the same four
+  writer. This is `Arrow.Ipc.File.writer/3` for streams: the same four
   functions, with the same checks. Unlike a file, a stream may replace a
   dictionary between batches, see `write_dictionary/4`.
+
+  The options are those of `encode_to_iodata/4`, given the same way
+  (`writer(schema, compression: :lz4_frame)` when there are no
+  dictionaries to start with). They apply to every dictionary and batch
+  written through the writer.
 
   The frame builders (`schema_message_frame/1` and the others) produce
   the same bytes without any of the checks.
 
   Raises `ArgumentError` when a dictionary does not pass
-  `Arrow.validate/2` or no field of the schema uses its id.
+  `Arrow.validate/2` or no field of the schema uses its id, and for an
+  invalid option.
   """
-  @spec writer(Arrow.schema(), dictionaries()) :: {iodata(), writer()}
-  def writer(%{fields: _, metadata: _} = schema, dictionaries \\ %{})
-      when is_map(dictionaries) do
+  @spec writer(Arrow.schema(), dictionaries() | [encode_option()], [encode_option()]) ::
+          {iodata(), writer()}
+  def writer(%{fields: _, metadata: _} = schema, dictionaries \\ %{}, opts \\ []) do
+    {dictionaries, opts} = encode_args!(dictionaries, opts)
     {schema_frame, _size} = schema_message_frame(schema)
-    writer = %{schema: schema, missing: dictionary_ids(schema), written: []}
+    writer = %{schema: schema, missing: dictionary_ids(schema), written: [], opts: opts}
 
     {frames, writer} =
       dictionaries
@@ -630,12 +730,14 @@ defmodule Arrow.Ipc.Stream do
   @spec write_dictionary(writer(), non_neg_integer(), Arrow.Array.t(), delta: boolean()) ::
           {iodata(), writer()}
   def write_dictionary(%{schema: schema, written: written} = writer, id, values, opts \\ []) do
-    if delta_option!(opts) and id not in written do
+    delta? = delta_option!(opts)
+
+    if delta? and id not in written do
       raise ArgumentError,
             "cannot write a delta for dictionary #{id}: the dictionary has not been written"
     end
 
-    {frame, _meta_len, _body_len} = dictionary_batch_message_frame(id, values, schema, opts)
+    {frame, _meta_len, _body_len} = dictionary_frame(id, values, schema, delta?, writer.opts)
 
     {frame,
      %{writer | missing: List.delete(writer.missing, id), written: Enum.uniq([id | written])}}
@@ -651,7 +753,7 @@ defmodule Arrow.Ipc.Stream do
   @spec write_batch(writer(), Arrow.record_batch()) :: {iodata(), writer()}
   def write_batch(%{schema: schema, missing: missing} = writer, batch) do
     check_dictionaries_written!(missing)
-    {batch_frame(batch, schema), writer}
+    {batch_frame(batch, schema, writer.opts), writer}
   end
 
   ## ---------------------------------------------------------------------
@@ -674,24 +776,37 @@ defmodule Arrow.Ipc.Stream do
   padded metadata + body. Returns iodata, the framing-inclusive metadata
   length, and the body length; the frame is their sum in bytes.
 
-  The iodata references the batch's buffers; nothing is copied. Raises
-  `ArgumentError` when the batch does not pass `Arrow.validate/1`.
+  Without compression the iodata references the batch's buffers and
+  nothing is copied. Options (`t:encode_option/0`): `:compression` and
+  `:compression_level`; the body length returned is that of the body as
+  written.
+
+  Raises `ArgumentError` when the batch does not pass `Arrow.validate/1`,
+  and for an invalid option.
   """
-  @spec record_batch_message_frame(Arrow.record_batch()) ::
+  @spec record_batch_message_frame(Arrow.record_batch(), [encode_option()]) ::
           {iodata(), non_neg_integer(), non_neg_integer()}
-  def record_batch_message_frame(%{schema: _, columns: _} = batch) do
-    %{length: row_count, nodes: nodes, buffers: buffers, body: body, body_length: body_length} =
-      Body.encode_to_iodata(batch)
+  def record_batch_message_frame(%{schema: _, columns: _} = batch, opts \\ []),
+    do: record_batch_frame(batch, Body.encode_options!(opts))
 
-    metadata =
-      Metadata.encode_message(
-        {:RecordBatch, %{length: row_count, nodes: nodes, buffers: buffers}},
-        body_length
-      )
-
+  @doc false
+  # record_batch_message_frame/2 with its options checked already.
+  @spec record_batch_frame(Arrow.record_batch(), Body.encode_opts()) ::
+          {iodata(), non_neg_integer(), non_neg_integer()}
+  def record_batch_frame(batch, opts) do
+    %{body: body, body_length: body_length} = encoded = Body.encode_to_iodata(batch, opts)
+    metadata = Metadata.encode_message({:RecordBatch, fb_record_batch(encoded)}, body_length)
     {iodata, meta_len} = frame(metadata, body)
     {iodata, meta_len, body_length}
   end
+
+  # The RecordBatch table of an encoded body. A plain body has no
+  # `compression` key at all, which keeps its metadata as it always was.
+  defp fb_record_batch(%{length: length, nodes: nodes, buffers: buffers, compression: nil}),
+    do: %{length: length, nodes: nodes, buffers: buffers}
+
+  defp fb_record_batch(%{length: length, nodes: nodes, buffers: buffers, compression: c}),
+    do: %{length: length, nodes: nodes, buffers: buffers, compression: c}
 
   @doc """
   Builds a single DictionaryBatch message frame from a dictionary id and
@@ -708,23 +823,36 @@ defmodule Arrow.Ipc.Stream do
     new entries, which a reader appends to the dictionary it has for
     `id`. Default: `false`, the message defines or replaces the
     dictionary.
+  - `:compression`, `:compression_level` — see `t:encode_option/0`.
   """
   @spec dictionary_batch_message_frame(
           non_neg_integer(),
           Arrow.Array.t(),
           Arrow.schema() | nil,
-          delta: boolean()
+          [{:delta, boolean()} | encode_option()]
         ) ::
           {iodata(), non_neg_integer(), non_neg_integer()}
   def dictionary_batch_message_frame(id, array, schema \\ nil, opts \\ []) when is_map(array) do
-    delta? = delta_option!(opts)
+    {delta, opts} = Keyword.pop(opts, :delta, false)
+    dictionary_frame(id, array, schema, delta_option!(delta: delta), Body.encode_options!(opts))
+  end
 
-    %{nodes: nodes, buffers: buffers, body: body, body_length: body_length} =
-      Body.encode_array_to_iodata(array, dictionary_value_field(schema, id))
+  @doc false
+  # dictionary_batch_message_frame/4 with its options checked already.
+  @spec dictionary_frame(
+          non_neg_integer(),
+          Arrow.Array.t(),
+          Arrow.schema() | nil,
+          boolean(),
+          Body.encode_opts()
+        ) :: {iodata(), non_neg_integer(), non_neg_integer()}
+  def dictionary_frame(id, array, schema, delta?, opts) do
+    %{body: body, body_length: body_length} =
+      encoded = Body.encode_array_to_iodata(array, dictionary_value_field(schema, id), opts)
 
     dict_batch_map = %{
       id: id,
-      data: %{length: Arrow.Array.length(array), nodes: nodes, buffers: buffers},
+      data: fb_record_batch(Map.put(encoded, :length, Arrow.Array.length(array))),
       isDelta: delta?
     }
 
@@ -768,6 +896,22 @@ defmodule Arrow.Ipc.Stream do
   # The ids of every dictionary the schema's fields use.
   @spec dictionary_ids(Arrow.schema()) :: [non_neg_integer()]
   def dictionary_ids(%{fields: fields}), do: fields |> collect_dictionary_ids([]) |> Enum.uniq()
+
+  @doc false
+  # The dictionaries and options of an encoder that takes
+  # `(dictionaries \\ %{}, opts \\ [])`, where the options may stand in
+  # the place of the dictionaries. The options come back checked.
+  @spec encode_args!(term(), term()) :: {dictionaries(), Body.encode_opts()}
+  def encode_args!(dictionaries, opts) when is_map(dictionaries) and is_list(opts),
+    do: {dictionaries, Body.encode_options!(opts)}
+
+  def encode_args!(opts, []) when is_list(opts), do: {%{}, Body.encode_options!(opts)}
+
+  def encode_args!(dictionaries, opts) do
+    raise ArgumentError,
+          "expected a dictionary registry (a map) and a list of options, got " <>
+            "#{inspect(dictionaries, limit: 5)} and #{inspect(opts, limit: 5)}"
+  end
 
   @doc false
   @spec check_batch_schema!(Arrow.record_batch(), Arrow.schema()) :: :ok
@@ -851,8 +995,16 @@ defmodule Arrow.Ipc.Stream do
   def concat_dictionary(_id, [array], _opts), do: array
 
   def concat_dictionary(id, pieces, opts) do
-    length = Enum.reduce(pieces, 0, &(Arrow.Array.length(&1) + &2))
+    check_rows!(id, Enum.reduce(pieces, 0, &(Arrow.Array.length(&1) + &2)), opts)
+    Arrow.Array.concat(pieces)
+  rescue
+    # Offsets that outgrow 32 bits: the parts are valid, their sum is not
+    # an array of this type.
+    error in ArgumentError ->
+      unsupported!("dictionary #{id} cannot be extended: #{error.message}")
+  end
 
+  defp check_rows!(id, length, opts) do
     case Keyword.get(opts, :max_rows, @default_max_rows) do
       max when is_integer(max) and length > max ->
         unsupported!(
@@ -861,13 +1013,8 @@ defmodule Arrow.Ipc.Stream do
         )
 
       _ ->
-        Arrow.Array.concat(pieces)
+        length
     end
-  rescue
-    # Offsets that outgrow 32 bits: the parts are valid, their sum is not
-    # an array of this type.
-    error in ArgumentError ->
-      unsupported!("dictionary #{id} cannot be extended: #{error.message}")
   end
 
   # The one place the descriptors of a RecordBatch (alone, or inside a
@@ -1047,10 +1194,6 @@ defmodule Arrow.Ipc.Stream do
     {{:schema, schema}, %{decoder | schema: schema}}
   end
 
-  defp handle_message(%{header: {kind, _}}, _body, _decoder)
-       when kind in [:Tensor, :SparseTensor],
-       do: unsupported!("#{kind} messages are out of scope for the stream reader")
-
   defp handle_message(%{header: {kind, _}}, _body, %{schema: nil})
        when kind in [:RecordBatch, :DictionaryBatch],
        do: malformed!("#{kind} message before Schema")
@@ -1064,39 +1207,67 @@ defmodule Arrow.Ipc.Stream do
     opts = body_opts(decoder)
     {id, values, delta?} = read_dictionary_batch(message, body, decoder.schema, opts)
 
-    array =
-      case decoder.dictionaries do
-        _dictionaries when not delta? ->
-          values
+    case decoder do
+      %{join_deltas: true, dictionaries: dictionaries} ->
+        array =
+          case dictionaries do
+            _dictionaries when not delta? ->
+              values
 
-        %{^id => previous} ->
-          concat_dictionary(id, [previous, values], opts)
+            %{^id => previous} ->
+              concat_dictionary(id, [previous, values], opts)
 
-        _dictionaries ->
-          malformed!("delta DictionaryBatch for id #{id}, which has no dictionary to extend")
-      end
+            _dictionaries ->
+              no_dictionary_for_delta!(id)
+          end
 
-    {{:dictionary, id, array},
-     %{decoder | dictionaries: Map.put(decoder.dictionaries, id, array)}}
+        {{:dictionary, id, array}, %{decoder | dictionaries: Map.put(dictionaries, id, array)}}
+
+      # For decode/2, which joins the pieces itself (see collect/2). All
+      # this decoder needs of a dictionary is its length, to check the
+      # indices of the batches against at the :full level; a null array
+      # of that length stands in for it in the registry.
+      %{join_deltas: false, dictionaries: dictionaries} ->
+        length = Arrow.Array.length(values)
+
+        {tag, length} =
+          case dictionaries do
+            _dictionaries when not delta? -> {:dictionary, length}
+            %{^id => previous} -> {:delta, check_rows!(id, previous.length + length, opts)}
+            _dictionaries -> no_dictionary_for_delta!(id)
+          end
+
+        {{tag, id, values},
+         %{decoder | dictionaries: Map.put(dictionaries, id, Arrow.Array.null(length))}}
+    end
   end
 
   defp handle_message(%{header: other}, _body, _decoder),
     do: malformed!("unexpected Message header variant: #{header_name(other)}")
 
+  @spec no_dictionary_for_delta!(term()) :: no_return()
+  defp no_dictionary_for_delta!(id),
+    do: malformed!("delta DictionaryBatch for id #{id}, which has no dictionary to extend")
+
   defp body_opts(%{body_opts: opts, dictionaries: dictionaries}),
     do: [dictionaries: dictionaries] ++ opts
 
   # Folds the events of a whole stream into the payload of `decode/2`.
+  # The events come from a decoder that does not join deltas: a delta is
+  # a `{:delta, id, new_values}` event.
   #
-  # While folding, `dictionaries` maps an id to `{pieces, shift}`: the
-  # dictionaries the stream has had for the id that record batches have
-  # used, latest first, and the number of values in all but the latest —
-  # which is where the latest starts in their concatenation, and what the
-  # indices of the batches that use it are shifted by.
+  # While folding, `dictionaries` maps an id to `{generations, shift}`:
+  # the dictionaries the stream has had for the id that record batches
+  # have used, latest first, and the number of values in all but the
+  # latest — which is where the latest starts in their concatenation, and
+  # what the indices of the batches that use it are shifted by. A
+  # generation is the list of its pieces, a dictionary and the deltas to
+  # it, latest first. Everything is joined once, at the end.
   defp collect([], %{schema: schema, dictionaries: dictionaries, batches: batches} = payload) do
     dictionaries =
-      Map.new(dictionaries, fn {id, {pieces, _shift}} ->
-        {id, concat_dictionary(id, Enum.reverse(pieces), max_rows: payload.max_rows)}
+      Map.new(dictionaries, fn {id, {generations, _shift}} ->
+        pieces = generations |> Enum.concat() |> Enum.reverse()
+        {id, concat_dictionary(id, pieces, max_rows: payload.max_rows)}
       end)
 
     {:ok, %{schema: schema, dictionaries: dictionaries, batches: Enum.reverse(batches)}}
@@ -1109,7 +1280,7 @@ defmodule Arrow.Ipc.Stream do
 
   defp collect([{:record_batch, batch, _dictionaries} | events], payload) do
     shifts =
-      for {id, {_pieces, shift}} when shift > 0 <- payload.dictionaries,
+      for {id, {_generations, shift}} when shift > 0 <- payload.dictionaries,
           into: %{},
           do: {id, shift}
 
@@ -1121,6 +1292,13 @@ defmodule Arrow.Ipc.Stream do
     collect(events, %{payload | batches: [batch | payload.batches]})
   end
 
+  # The decoder has checked that there is a dictionary to extend.
+  defp collect([{:delta, id, values} | events], %{dictionaries: dictionaries} = payload) do
+    %{^id => {[latest | earlier], shift}} = dictionaries
+    entry = {[[values | latest] | earlier], shift}
+    collect(events, %{payload | dictionaries: Map.put(dictionaries, id, entry)})
+  end
+
   defp collect([{:dictionary, id, array} | events], payload) do
     %{schema: schema, dictionaries: dictionaries, batches: batches, budget: budget} = payload
 
@@ -1129,19 +1307,21 @@ defmodule Arrow.Ipc.Stream do
         %{^id => {[latest | earlier], shift}} when batches != [] ->
           case prefix?(latest, array, Arrow.find_by_dictionary_id(schema, id), budget) do
             {true, budget} ->
-              {{[array | earlier], shift}, budget}
+              {{[[array] | earlier], shift}, budget}
 
-            {false, budget} ->
+            {false, latest, budget} ->
               check_shiftable!(schema, id)
-              {{[array, latest | earlier], shift + Arrow.Array.length(latest)}, budget}
+              {{[[array], latest | earlier], shift + pieces_length(latest)}, budget}
           end
 
         _ ->
-          {{[array], 0}, budget}
+          {{[[array]], 0}, budget}
       end
 
     collect(events, %{payload | dictionaries: Map.put(dictionaries, id, entry), budget: budget})
   end
+
+  defp pieces_length(pieces), do: Enum.reduce(pieces, 0, &(Arrow.Array.length(&1) + &2))
 
   # Whether the dictionary `new` starts with the values of `old`, in which
   # case every index into `old` means the same in `new` — a dictionary
@@ -1155,23 +1335,45 @@ defmodule Arrow.Ipc.Stream do
   # without members), and a few bytes of those can declare billions of
   # rows. When the budget does not cover a comparison the answer is no,
   # which is always safe: the dictionaries are then joined.
+  #
+  # `old` is the pieces of a dictionary, latest first. They are joined
+  # only when it comes to comparing values, and then stay joined: `{false,
+  # pieces, budget}` returns them as they now are. A piece is thus joined
+  # once on behalf of a dictionary that is at least as long as the join.
   defp prefix?(old, new, field, budget) do
-    old_length = Arrow.Array.length(old)
+    old_length = pieces_length(old)
 
     cond do
-      old == new -> {true, budget}
-      Arrow.Array.length(new) < old_length -> {false, budget}
+      old == [new] ->
+        {true, budget}
+
+      Arrow.Array.length(new) < old_length ->
+        {false, old, budget}
+
       # Dictionary columns inside the values compare by what they refer
       # to, which is not known here.
-      field == nil or collect_dictionary_ids(field.children, []) != [] -> {false, budget}
-      old_length > budget -> {false, budget}
-      true -> {prefix_chunks?(old, new, 0, old_length), budget - old_length}
+      field == nil or collect_dictionary_ids(field.children, []) != [] ->
+        {false, old, budget}
+
+      old_length > budget ->
+        {false, old, budget}
+
+      true ->
+        joined = concat_dictionary(field.dictionary.id, Enum.reverse(old), max_rows: :infinity)
+
+        if prefix_values?(joined, new, old_length),
+          do: {true, budget - old_length},
+          else: {false, [joined], budget - old_length}
     end
+  end
+
+  defp prefix_values?(old, new, length) do
+    prefix_chunks?(old, new, 0, length)
   rescue
     # Values that passed the :basic level of validation may still not be
     # readable (offsets that run backwards, say). Not a dictionary that
     # grew, then.
-    ArgumentError -> {false, budget}
+    ArgumentError -> false
   end
 
   defp prefix_chunks?(_old, _new, length, length), do: true

@@ -38,19 +38,31 @@ defmodule Arrow.Ipc.Body do
 
   ## Copies
 
-  Encoding never copies buffer contents: the body returned by
-  `encode_to_iodata/1` is a list of the caller's own buffer binaries
-  interleaved with alignment padding. Decoding never copies either: the
-  buffers of a decoded array are sub-binaries of the body.
+  Encoding without compression never copies buffer contents: the body
+  returned by `encode_to_iodata/2` is a list of the caller's own buffer
+  binaries interleaved with alignment padding. Decoding never copies
+  either: the buffers of a decoded array are sub-binaries of the body.
+
+  ## Compression
+
+  With the `:compression` option every buffer is compressed on its own
+  (`BodyCompressionMethod.BUFFER`): the body then consists of new
+  binaries, and the result carries the `compression` to record in the
+  RecordBatch metadata. A buffer that does not shrink is stored as it is
+  (by reference) behind its 8-byte prefix, and when the compressed body
+  as a whole is not smaller than the plain one, the plain body is
+  returned instead, with `compression: nil`.
 
   ## Validation
 
-  Both directions run `Arrow.validate/2`. `encode_to_iodata/1` raises
+  Both directions run `Arrow.validate/2`. `encode_to_iodata/2` raises
   `ArgumentError` for a batch that fails it; `decode/6` raises
   `Arrow.DecodeError` (kind `:malformed`) when the descriptors point
   outside the body, when there are too few or too many of them for the
   schema, or when the arrays they describe fail validation.
   """
+
+  alias Arrow.Ipc.Compression
 
   @alignment 8
   @default_max_rows 2_147_483_647
@@ -70,16 +82,34 @@ defmodule Arrow.Ipc.Body do
         }
 
   @typedoc """
-  The result of `encode_to_iodata/1`: descriptors plus the body as iodata
-  and its size in bytes.
+  The result of `encode_to_iodata/2`: descriptors plus the body as iodata
+  and its size in bytes, and the `BodyCompression` table for the
+  RecordBatch metadata (`nil` for a plain body).
   """
   @type encoded_iodata :: %{
           length: non_neg_integer(),
           nodes: [node_desc()],
           buffers: [buffer_desc()],
           body: iodata(),
-          body_length: non_neg_integer()
+          body_length: non_neg_integer(),
+          compression: compression()
         }
+
+  @typedoc "What an encoded body is compressed with: `nil` when it is not."
+  @type compression :: nil | %{codec: :LZ4_FRAME | :ZSTD, method: :BUFFER}
+
+  @typedoc """
+  Options of `encode_to_iodata/2` and `encode_array_to_iodata/3`:
+
+  - `:compression` — `:lz4_frame`, `:zstd` (OTP 28 or later) or `nil`
+    (default): the codec the buffers of the body are compressed with;
+  - `:compression_level` — the ZSTD level, an integer (default: ZSTD's
+    own). LZ4 has no levels.
+  """
+  @type encode_opts :: [
+          compression: :lz4_frame | :zstd | nil,
+          compression_level: integer() | nil
+        ]
 
   @typedoc """
   Options of `decode/6` and `decode_array_buffers/5`:
@@ -142,22 +172,55 @@ defmodule Arrow.Ipc.Body do
           "#{inspect(name)} must be a positive integer or :infinity, got #{inspect(other)}"
   end
 
-  @doc """
-  Walks `batch`'s columns and produces the body plus the parallel `nodes`
-  and `buffers` lists. The body is iodata made of the batch's own buffer
-  binaries and padding; nothing is copied.
+  @doc false
+  # Checks the options the public encoders (`Arrow.Ipc.Stream`,
+  # `Arrow.Ipc.File`) pass through to this module, so that a codec this
+  # runtime cannot compress with is refused where the option is given
+  # and not at the first batch. Raises `ArgumentError`.
+  @spec encode_options!(keyword()) :: encode_opts()
+  def encode_options!([]), do: []
 
-  Raises `ArgumentError` when the batch does not pass `Arrow.validate/1`.
-  """
-  @spec encode_to_iodata(Arrow.record_batch()) :: encoded_iodata()
-  def encode_to_iodata(batch) do
-    validate!(batch, [])
-    acc = Enum.reduce(batch.columns, {[], [], [], 0}, &encode_array/2)
-    Map.put(finish_encode(acc), :length, batch.length)
+  def encode_options!(opts) do
+    opts = Keyword.validate!(opts, compression: nil, compression_level: nil)
+    level = opts[:compression_level]
+
+    if not (is_nil(level) or is_integer(level)) do
+      raise ArgumentError, ":compression_level must be an integer, got #{inspect(level)}"
+    end
+
+    case opts[:compression] do
+      nil ->
+        []
+
+      codec when codec in [:lz4_frame, :zstd] ->
+        # Raises for ZSTD on a runtime without it.
+        _ = Compression.compress_body(codec, [])
+        opts
+
+      other ->
+        raise ArgumentError,
+              ":compression must be :lz4_frame, :zstd or nil, got #{inspect(other)}"
+    end
   end
 
   @doc """
-  Like `encode_to_iodata/1`, with the body flattened into one binary
+  Walks `batch`'s columns and produces the body plus the parallel `nodes`
+  and `buffers` lists. Without compression the body is iodata made of the
+  batch's own buffer binaries and padding; nothing is copied.
+
+  Raises `ArgumentError` when the batch does not pass `Arrow.validate/1`,
+  for an unknown `:compression`, and for `:zstd` on an OTP release
+  without the `:zstd` module.
+  """
+  @spec encode_to_iodata(Arrow.record_batch(), encode_opts()) :: encoded_iodata()
+  def encode_to_iodata(batch, opts \\ []) do
+    validate!(batch, [])
+    acc = Enum.reduce(batch.columns, {[], [], [], 0}, &encode_array/2)
+    acc |> finish_encode() |> compress(opts) |> Map.put(:length, batch.length)
+  end
+
+  @doc """
+  Like `encode_to_iodata/2` without options, with the body flattened into one binary
   (which copies it once).
   """
   @spec encode(Arrow.record_batch()) :: encoded()
@@ -170,15 +233,16 @@ defmodule Arrow.Ipc.Body do
   Raises `ArgumentError` when the array does not pass `Arrow.validate/2`
   — against `field` when one is given, otherwise against its own type.
   """
-  @spec encode_array_to_iodata(Arrow.Array.t(), Arrow.field() | nil) :: %{
+  @spec encode_array_to_iodata(Arrow.Array.t(), Arrow.field() | nil, encode_opts()) :: %{
           nodes: [node_desc()],
           buffers: [buffer_desc()],
           body: iodata(),
-          body_length: non_neg_integer()
+          body_length: non_neg_integer(),
+          compression: compression()
         }
-  def encode_array_to_iodata(array, field \\ nil) do
+  def encode_array_to_iodata(array, field \\ nil, opts \\ []) do
     validate!(array, field: field)
-    finish_encode(encode_array(array, {[], [], [], 0}))
+    array |> encode_array({[], [], [], 0}) |> finish_encode() |> compress(opts)
   end
 
   @doc """
@@ -260,7 +324,53 @@ defmodule Arrow.Ipc.Body do
   end
 
   defp flatten_body(%{body: body} = encoded) do
-    encoded |> Map.delete(:body_length) |> Map.put(:body, IO.iodata_to_binary(body))
+    encoded |> Map.drop([:body_length, :compression]) |> Map.put(:body, IO.iodata_to_binary(body))
+  end
+
+  # Compresses the buffers of a finished body, each on its own, and keeps
+  # the result when the body got smaller. Otherwise — every buffer was
+  # stored, or what the others saved does not pay for the 8-byte
+  # prefixes — the plain body is written: it is smaller, and a reader
+  # uses it without a copy.
+  defp compress(encoded, opts) do
+    case Keyword.get(opts, :compression) do
+      nil ->
+        Map.put(encoded, :compression, nil)
+
+      codec ->
+        {buffers, body, body_length} =
+          Compression.compress_body(
+            codec,
+            body_buffers(encoded.buffers, encoded.body),
+            level: Keyword.get(opts, :compression_level)
+          )
+
+        if body_length < encoded.body_length do
+          %{
+            nodes: encoded.nodes,
+            buffers: buffers,
+            body: body,
+            body_length: body_length,
+            compression: %{codec: fb_codec(codec), method: :BUFFER}
+          }
+        else
+          Map.put(encoded, :compression, nil)
+        end
+    end
+  end
+
+  defp fb_codec(:lz4_frame), do: :LZ4_FRAME
+  defp fb_codec(:zstd), do: :ZSTD
+
+  # The buffers of a plain body, one per descriptor: push_buffer/3 put
+  # nothing into the body for an empty buffer, and the data followed by
+  # its padding, if it needs any, for every other.
+  defp body_buffers([], []), do: []
+  defp body_buffers([%{length: 0} | descs], body), do: [<<>> | body_buffers(descs, body)]
+
+  defp body_buffers([%{length: length} | descs], [data | body]) do
+    body = if padding(length) == 0, do: body, else: tl(body)
+    [data | body_buffers(descs, body)]
   end
 
   # The body for a dictionary-encoded column is just the indices. The

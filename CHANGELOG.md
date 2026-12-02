@@ -9,8 +9,8 @@
 
 A rework for small devices and for input that cannot be trusted: 136
 modules became 17, the runtime dependency is gone, streams and files can
-be read and written a message at a time, and the decoders validate what
-they return. Almost every call site needs a change; the sections below
+be read and written a message at a time, with LZ4 or ZSTD compression,
+and the decoders validate what they return. Almost every call site needs a change; the sections below
 say which.
 
 ### Breaking: the data model
@@ -82,7 +82,8 @@ say which.
   a buffer smaller than its length requires, an array whose type is not
   its field's. 0.1.0 wrote such batches out as corrupt streams.
 - They also raise for a batch whose schema is not the one being written,
-  and for a dictionary id no field of the schema uses.
+  for a dictionary id no field of the schema uses, and for a schema with
+  a field name, metadata key or timezone that is not valid UTF-8.
 - A buffer longer than its array needs is written at the size the array
   needs.
 - Schema metadata is byte-for-byte different where a schema repeats a
@@ -110,6 +111,11 @@ say which.
   an `:unsupported` error; the incremental decoder reads all of them. A
   file with two dictionaries for one id is `:malformed`, as are
   dictionary Blocks that overlap one another.
+- A schema with a field name, metadata key or timezone that is not
+  valid UTF-8 is `:malformed`: these are handed out as Elixir strings.
+  Metadata values are bytes and are passed through as they are.
+- A file whose record batch Blocks overlap, or list a batch more than
+  once, is `:malformed`.
 - A batch or array that declares more than 2^31 − 1 rows is an
   `:unsupported` error unless `max_rows:` says otherwise (see below).
 - A dictionary field without an index type reads as signed 32-bit
@@ -155,7 +161,10 @@ say which.
   column in constant memory, and `copy/1` detaches an array from the
   binary it was decoded from, compacting slices.
 - **`Arrow.validate/2`**, with levels `:basic` (O(arrays)) and `:full`
-  (O(rows): offset monotonicity, null counts, dictionary index bounds).
+  (O(rows): offset monotonicity, null counts, dictionary index bounds,
+  and that the non-null values of `:utf8` and `:large_utf8` arrays are
+  valid UTF-8 — so `validate: :full` on a decoder rejects strings that
+  are not).
 - **`Arrow.Array.concat/1`** joins arrays of one type end to end — every
   layout, nested ones and dictionary-encoded columns included, slices
   too — in time linear in the result.
@@ -169,11 +178,11 @@ say which.
   of binaries (`File.stream!/2`, a `Stream.resource/3` around a socket)
   into a lazy enumerable of the decoder's events, raising
   `Arrow.DecodeError` on a bad or truncated stream;
-  `Arrow.Ipc.Stream.encode_stream/3` encodes an enumerable of record
+  `Arrow.Ipc.Stream.encode_stream/4` encodes an enumerable of record
   batches into a lazy enumerable of iodata frames, for
   `Enum.into(File.stream!(path))`; `Arrow.Ipc.File.stream!/1` is a lazy
   enumerable of the batches of a file, reading one message per batch.
-- **Incremental stream writing**: `Arrow.Ipc.Stream.writer/2`,
+- **Incremental stream writing**: `Arrow.Ipc.Stream.writer/3`,
   `write_dictionary/4`, `write_batch/2`, `finish/1`, the same functions
   as the file writer. It checks that batches have the stream's schema
   and that their dictionaries have been written, and takes replacement
@@ -182,27 +191,47 @@ say which.
   streams and files — the dictionary becomes the concatenation of what
   it was and the delta — and written with the `delta: true` option of
   `Arrow.Ipc.Stream.dictionary_batch_message_frame/4` and of both
-  writers' `write_dictionary/4`.
+  writers' `write_dictionary/4`. `Arrow.Ipc.Stream.decode/2` and the
+  file readers join a dictionary and its deltas once; the incremental
+  decoder, whose every event carries the dictionary as it then stands,
+  copies it for each delta.
 - **Legacy framing in files**: files written before Arrow 0.15, whose
   messages have no continuation marker, are read, as such streams
   already were. The `0.14.1` gold files of `arrow-testing` are part of
   the fixtures suite.
-- **iodata encoders**: `encode_to_iodata/3` on both formats, and frame
+- **iodata encoders**: `encode_to_iodata/4` on both formats, and frame
   builders that return iodata referencing the caller's buffers. Encoding
-  no longer copies buffer contents; `encode/3` flattens once at the end.
+  no longer copies buffer contents; `encode/4` flattens once at the end.
 - **Random access to files**: `Arrow.Ipc.File.reader/2` (over a binary,
   an IO device, or a function serving byte ranges), `open/2`, `close/1`,
   `batch_count/1`, `batch_length/2`, `read_batch/2`,
   `read_dictionaries/1` read the footer and then only the messages asked
   for.
-- **Incremental file writing**: `Arrow.Ipc.File.writer/2`,
+- **Incremental file writing**: `Arrow.Ipc.File.writer/3`,
   `write_dictionary/4`, `write_batch/2`, `finish/1`. A file cut short
   before `finish/1` is readable as a stream.
 - **Decompression**: record batch and dictionary bodies compressed with
   `LZ4_FRAME` (implemented in Elixir: linked and independent blocks,
   checksums, content size, concatenated and skippable frames) or `ZSTD`
   (OTP 28's `:zstd`; `:unsupported` on OTP 27) are decompressed on
-  reading. 0.1.0 rejected them. Writing does not compress.
+  reading. 0.1.0 rejected them.
+- **Compression**: `compression: :lz4_frame | :zstd` (and
+  `compression_level:` for ZSTD) on every encode path —
+  `Arrow.Ipc.Stream.encode/4`, `encode_to_iodata/4`, `encode_stream/4`,
+  `writer/3`, `record_batch_message_frame/2`,
+  `dictionary_batch_message_frame/4`, and `Arrow.Ipc.File.encode/4`,
+  `encode_to_iodata/4`, `writer/3` — compresses record batch and
+  dictionary bodies, each buffer on its own as the format defines. The
+  options are a new last argument (the dictionaries stay where they
+  were), and may take the place of the dictionaries when there are none:
+  `encode(schema, batches, compression: :lz4_frame)`. LZ4 is a
+  pure-Elixir compressor; ZSTD is OTP 28's and raises `ArgumentError` on
+  OTP 27, where the option is given. A body that compression does not
+  make smaller is written plain, byte for byte as without the option. A
+  file's footer records the compressed lengths, so random access is
+  unchanged. `mix arrow.convert` takes `--compression lz4|zstd`. Checked
+  against pyarrow 26, which reads the streams and files of both codecs
+  back equal to the uncompressed ones.
 - **Decoder options**, on every decoder: `validate:` (`:basic` |
   `:full`), `max_message_size:` (bytes buffered for one message, and
   what a compressed body may expand to; default 64 MiB for the
@@ -217,9 +246,22 @@ say which.
 
 Measured on Elixir 1.20 / OTP 29, x86-64; before → after.
 
-- Footprint: 136 modules → 17; stripped BEAM size 234 KB → 136 KB;
-  loaded code 1,279 KB → 805 KB, plus Jason's 27 modules and 382 KB
-  that are no longer loaded at all.
+- Footprint: 136 modules → 17; stripped BEAM size 234 KB → 144 KB;
+  loaded code 1,279 KB → 858 KB, plus Jason's 27 modules and 382 KB
+  that are no longer loaded at all. (Of the 144 KB, the metadata codec
+  is 28 and body compression 11.)
+- Compression, new: a record batch of 100,000 rows of `int64` and
+  `utf8` (2.9 MB) is written in 33 ms with LZ4 (to 0.9 MB) and 3.6 ms
+  with ZSTD (to 0.5 MB), and read back in 12 ms and 3.2 ms; plain, both
+  take microseconds, as nothing is copied. A batch that does not shrink
+  costs the attempt (a one-row batch: 6 µs with LZ4, 16 µs with ZSTD,
+  against 5 µs) and is written plain.
+- `validate: :full` on that batch takes 7.5 ms, of which the UTF-8 check
+  is about 4.5 ms.
+- `Arrow.Ipc.Stream.decode/2` on 4,000 one-value deltas to a dictionary
+  of 100,000 strings: 25 ms. (The incremental decoder, which hands out
+  the dictionary as it stands after every delta, takes 3 s for the same
+  stream.)
 - `to_list/2` is linear. A `list<int32>` column of 80,000 rows: 24 s →
   56 ms. A dictionary column of 80,000 rows over 80,000 entries: 7.6 s →
   11 ms. A million `int64`: 492 ms → 72 ms.

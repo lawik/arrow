@@ -218,7 +218,131 @@ defmodule Arrow.Ipc.StreamingTest do
     test "copy: true leaves nothing referring to the input" do
       binary = delta_stream()
       assert {:ok, %{dictionaries: %{0 => dictionary}}} = Stream.decode(binary, copy: true)
-      assert :binary.referenced_byte_size(dictionary.values) == byte_size(dictionary.values)
+      # (Not exactly its own size: a small binary may sit in a larger
+      # allocation of its own, as on OTP 27.)
+      assert :binary.referenced_byte_size(dictionary.values) < byte_size(dictionary.values) + 64
+      assert byte_size(binary) > 500
+    end
+
+    # A dictionary of `size` values, then `deltas` times a batch and a
+    # delta of one value.
+    defp many_deltas_stream(size, deltas, index_type) do
+      schema = dict_schema(index_type)
+      words = fn range -> utf8(Enum.map(range, &"value #{&1}")) end
+
+      stream(schema, [
+        dictionary_frame(0, words.(1..size), schema)
+        | Enum.flat_map(1..deltas, fn i ->
+            [
+              batch_frame(dict_batch([0, size + i - 2], index_type)),
+              dictionary_frame(0, words.((size + i)..(size + i)), schema, delta: true)
+            ]
+          end)
+      ])
+    end
+
+    defp reductions(fun) do
+      :erlang.garbage_collect()
+      {:reductions, before} = Process.info(self(), :reductions)
+      result = fun.()
+      {:reductions, after_} = Process.info(self(), :reductions)
+      {after_ - before, result}
+    end
+
+    test "decode/2 takes a delta for a delta, however many there are" do
+      # More deltas onto a larger dictionary than the budget decode/2 has
+      # for recognising a replacement that only grew: a delta must not be
+      # mistaken for a replacement, which would join the dictionary to
+      # itself and move the indices of the batches up.
+      binary = many_deltas_stream(20_000, 600, Type.int16())
+
+      assert {:ok, %{dictionaries: %{0 => dictionary}, batches: batches}} =
+               Stream.decode(binary, validate: :full)
+
+      assert Array.length(dictionary) == 20_600
+      assert Array.at(dictionary, 20_599) == "value 20600"
+      assert Arrow.validate(dictionary, level: :full) == :ok
+      assert batches == for({:record_batch, batch, _} <- events(binary), do: batch)
+
+      assert Enum.map(batches, &Array.to_list(hd(&1.columns).indices)) ==
+               for(i <- 1..600, do: [0, 20_000 + i - 2])
+    end
+
+    test "decode/2 joins a dictionary and its deltas once: the cost is linear in the deltas" do
+      {few, {:ok, _}} =
+        reductions(fn -> Stream.decode(many_deltas_stream(50_000, 100, Type.int32())) end)
+
+      {many, {:ok, payload}} =
+        reductions(fn -> Stream.decode(many_deltas_stream(50_000, 800, Type.int32())) end)
+
+      assert Array.length(payload.dictionaries[0]) == 50_800
+      # Eight times the messages. Joining 50,000 values at every delta
+      # would add some 100,000 reductions for each of them.
+      assert many < few * 12, "#{few} reductions for 100 deltas, #{many} for 800"
+      assert many < 800 * 20_000
+    end
+
+    test "a delta to a dictionary whose values hold a dictionary column" do
+      inner =
+        Arrow.field("item", Type.utf8(), dictionary: Arrow.dictionary_encoding(1, Type.int8()))
+
+      schema =
+        Arrow.schema([
+          Arrow.field("l", Type.list(),
+            children: [inner],
+            dictionary: Arrow.dictionary_encoding(0, Type.int8())
+          )
+        ])
+
+      lists = fn sizes, indices ->
+        Array.new(Type.list(),
+          length: length(sizes),
+          offsets: Arrow.Buffer.pack_int32_offsets(sizes),
+          values: Array.dictionary(1, Array.from_list(Type.int8(), indices))
+        )
+      end
+
+      batch = fn indices ->
+        Arrow.record_batch(schema, [Array.dictionary(0, Array.from_list(Type.int8(), indices))])
+      end
+
+      binary =
+        stream(schema, [
+          dictionary_frame(1, utf8(["a", "b"]), schema),
+          dictionary_frame(0, lists.([2, 1], [0, 1, 0]), schema),
+          batch_frame(batch.([1, 0])),
+          dictionary_frame(0, lists.([1], [1]), schema, delta: true),
+          batch_frame(batch.([2, 0]))
+        ])
+
+      expected = [[[["a"], ["a", "b"]]], [[["b"], ["a", "b"]]]]
+      assert incremental_rows(binary) == expected
+      assert decoded_rows(binary, validate: :full) == expected
+
+      # The batches are as they are in the stream: nothing was moved.
+      assert {:ok, %{batches: batches, dictionaries: %{0 => outer}}} = Stream.decode(binary)
+      assert batches == [batch.([1, 0]), batch.([2, 0])]
+      assert Array.length(outer) == 3
+    end
+
+    test "decode/2 at the :full level checks indices against the dictionary as of the batch" do
+      schema = dict_schema()
+
+      binary =
+        stream(schema, [
+          dictionary_frame(0, utf8(["a", "b"]), schema),
+          # Index 2 only exists after the delta.
+          batch_frame(dict_batch([2])),
+          dictionary_frame(0, utf8(["c"]), schema, delta: true),
+          batch_frame(dict_batch([2]))
+        ])
+
+      assert {:ok, _} = Stream.decode(binary)
+
+      assert {:error, %Arrow.DecodeError{kind: :malformed, message: message}} =
+               Stream.decode(binary, validate: :full)
+
+      assert message =~ "dictionary index 2 at slot 0 is out of bounds"
     end
 
     test "pyarrow's delta stream (emit_dictionary_deltas) reads as its batches" do
@@ -360,6 +484,88 @@ defmodule Arrow.Ipc.StreamingTest do
                IpcFile.decode(binary)
 
       assert message =~ "overlap"
+    end
+
+    # The file with the Blocks of its record batches rewritten.
+    defp with_batch_blocks(file, blocks_of) do
+      <<footer_length::little-signed-32, "ARROW1">> = binary_part(file, byte_size(file) - 10, 10)
+      data = binary_part(file, 0, byte_size(file) - 10 - footer_length)
+      footer = Metadata.decode_footer(binary_part(file, byte_size(data), footer_length))
+
+      new_footer =
+        Metadata.encode_footer(footer.schema, footer.dictionaries, blocks_of.(footer.batches))
+
+      IO.iodata_to_binary([data, new_footer, <<byte_size(new_footer)::little-32>>, "ARROW1"])
+    end
+
+    test "record batch Blocks that repeat or overlap are malformed" do
+      file = IpcFile.encode(plain_schema(), plain_batches())
+      assert {:ok, _} = IpcFile.decode(with_batch_blocks(file, & &1))
+      assert {:ok, _} = IpcFile.decode(with_batch_blocks(file, &Enum.reverse/1))
+
+      # 24 bytes of footer for each time a batch is to be decoded again
+      # (and, were it compressed, decompressed again).
+      repeated = with_batch_blocks(file, fn [first | _] -> List.duplicate(first, 5000) end)
+
+      overlapping =
+        with_batch_blocks(file, fn [first, second, third] ->
+          [first, %{second | offset: second.offset - 8}, third]
+        end)
+
+      for binary <- [repeated, overlapping] do
+        assert {:error, %Arrow.DecodeError{kind: :malformed, message: message}} =
+                 IpcFile.decode(binary)
+
+        assert message =~ "record batch Blocks of the file overlap"
+        assert {:error, %Arrow.DecodeError{kind: :malformed}} = IpcFile.reader(binary)
+      end
+    end
+
+    test "validate: :full checks dictionary columns inside the values of a dictionary" do
+      inner =
+        Arrow.field("item", Type.utf8(), dictionary: Arrow.dictionary_encoding(1, Type.int8()))
+
+      schema =
+        Arrow.schema([
+          Arrow.field("l", Type.list(),
+            children: [inner],
+            dictionary: Arrow.dictionary_encoding(0, Type.int8())
+          )
+        ])
+
+      lists = fn index ->
+        Array.new(Type.list(),
+          length: 1,
+          offsets: Arrow.Buffer.pack_int32_offsets([1]),
+          values: Array.dictionary(1, Array.from_list(Type.int8(), [index]))
+        )
+      end
+
+      batch = Arrow.record_batch(schema, [Array.dictionary(0, Array.from_list(Type.int8(), [0]))])
+
+      file = fn index ->
+        IpcFile.encode(schema, [batch], %{0 => lists.(index), 1 => utf8(["a"])})
+      end
+
+      assert {:ok, _} = IpcFile.decode(file.(0), validate: :full)
+      # Index 99 into a dictionary of one value.
+      assert {:ok, _} = IpcFile.decode(file.(99))
+
+      assert {:error, %Arrow.DecodeError{kind: :malformed, message: message}} =
+               IpcFile.decode(file.(99), validate: :full)
+
+      assert message =~ "dictionary 0: list child: dictionary index 99 at slot 0 is out of bounds"
+
+      assert {:ok, reader} = IpcFile.reader(file.(99), validate: :full)
+      assert {:error, %Arrow.DecodeError{kind: :malformed}} = IpcFile.read_dictionaries(reader)
+      assert {:error, %Arrow.DecodeError{kind: :malformed}} = IpcFile.read_batch(reader, 0)
+      assert_raise Arrow.DecodeError, fn -> Enum.to_list(IpcFile.stream!(reader)) end
+
+      # The stream decoders have the registry when they read the values.
+      stream = Stream.encode(schema, [batch], %{0 => lists.(99), 1 => utf8(["a"])})
+
+      assert {:error, %Arrow.DecodeError{kind: :malformed}} =
+               Stream.decode(stream, validate: :full)
     end
 
     test "pyarrow's file with deltas between the batches" do
@@ -715,13 +921,14 @@ defmodule Arrow.Ipc.StreamingTest do
           batch_frame(batch.(rows))
         ])
 
-      {microseconds, result} = :timer.tc(fn -> Stream.decode(binary, max_rows: :infinity) end)
+      {cost, result} = reductions(fn -> Stream.decode(binary, max_rows: :infinity) end)
 
       assert {:ok, %{dictionaries: %{0 => dictionary}, batches: [_, second]}} = result
       # Too long to compare: joined, not recognised as having grown.
       assert dictionary == Array.null(2 * rows + 1)
       assert Array.to_list(hd(second.columns).indices) == [2 * rows]
-      assert microseconds < 1_000_000
+      # Nothing walks the rows: that would be billions of reductions.
+      assert cost < 100_000, "#{cost} reductions"
 
       # With the default :max_rows the joined dictionary is refused.
       assert {:error, %Arrow.DecodeError{kind: :unsupported}} =
@@ -866,6 +1073,35 @@ defmodule Arrow.Ipc.StreamingTest do
         )
 
       assert List.last(Enum.to_list(Stream.stream!(source))) == :end_of_stream
+      assert_received :closed
+    end
+
+    test "raises on a bad stream without asking for more, once its events are out" do
+      binary = Stream.encode(plain_schema(), plain_batches())
+      {_frame, schema_size} = Stream.schema_message_frame(plain_schema())
+      <<head::binary-size(^schema_size), _marker::32, rest::binary>> = binary
+      bad = head <> <<0xFFFFFFF0::little-32>> <> rest
+      test = self()
+
+      # The first chunk holds the schema and the damage. A source that
+      # blocks after it (a socket whose peer went quiet) must not be
+      # waited for.
+      source =
+        Elixir.Stream.resource(
+          fn -> [bad] end,
+          fn
+            [] -> flunk("pulled another chunk after the bad one")
+            [chunk | rest] -> {[chunk], rest}
+          end,
+          fn _ -> send(test, :closed) end
+        )
+
+      assert_raise Arrow.DecodeError, ~r/negative message metadata length/, fn ->
+        source |> Stream.stream!() |> Enum.each(&send(test, {:event, &1}))
+      end
+
+      assert_received {:event, {:schema, _}}
+      refute_received {:event, _}
       assert_received :closed
     end
 
@@ -1110,6 +1346,24 @@ defmodule Arrow.Ipc.StreamingTest do
 
       broken = %{dict_batch([0]) | length: 2}
       assert_raise ArgumentError, ~r/cannot encode/, fn -> Stream.write_batch(writer, broken) end
+    end
+
+    test "finish/1 tells a decoder, a stream writer and a file writer apart" do
+      {_head, writer} = Stream.writer(dict_schema())
+      assert Stream.finish(writer) == Stream.eos()
+
+      {_bytes, writer} = Stream.write_dictionary(writer, 0, utf8(["a"]))
+      assert Stream.finish(writer) == Stream.eos()
+
+      assert {:error, %Arrow.DecodeError{}} = Stream.finish(Stream.decoder())
+      {:ok, _events, decoder} = Stream.feed(Stream.decoder(), Stream.encode(plain_schema(), []))
+      assert Stream.finish(decoder) == :ok
+
+      # A file must be ended by its own module: the end-of-stream marker
+      # alone would leave it without a footer.
+      {_head, file_writer} = IpcFile.writer(dict_schema())
+      assert_raise FunctionClauseError, fn -> Stream.finish(file_writer) end
+      assert_raise FunctionClauseError, fn -> IpcFile.finish(writer) end
     end
 
     test "the two writers are interchangeable" do

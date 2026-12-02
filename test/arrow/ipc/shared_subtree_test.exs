@@ -25,8 +25,11 @@ defmodule Arrow.Ipc.SharedSubtreeTest do
   alias Arrow.Type
 
   @depth 30
-  # Generous: the decode takes well under a millisecond.
-  @deadline_ms 1_000
+  # Reductions, not time: a loaded machine cannot fail the test, and
+  # walking the tables the metadata describes — two million of them at
+  # depth 20, two billion at depth 30 — cannot pass it. Refusing takes a
+  # few thousand reductions, plus a few dozen per chunk fed.
+  @max_reductions 500_000
 
   ## ---------------------------------------------------------------------
   ## A minimal FlatBuffers reader, enough to find and patch `children`
@@ -123,9 +126,11 @@ defmodule Arrow.Ipc.SharedSubtreeTest do
     binary_part(file, 0, footer_start) <> footer <> binary_part(file, footer_end, 10)
   end
 
-  defp timed(fun) do
-    {micros, result} = :timer.tc(fun)
-    assert micros < @deadline_ms * 1_000, "took #{div(micros, 1000)} ms"
+  defp bounded(fun) do
+    {:reductions, before} = Process.info(self(), :reductions)
+    result = fun.()
+    {:reductions, after_} = Process.info(self(), :reductions)
+    assert after_ - before < @max_reductions, "took #{after_ - before} reductions"
     result
   end
 
@@ -150,17 +155,17 @@ defmodule Arrow.Ipc.SharedSubtreeTest do
   for depth <- [20, @depth] do
     test "Stream.decode/2 refuses a depth-#{depth} shared-children schema" do
       bin = stream(unquote(depth), true)
-      assert_refused(timed(fn -> Stream.decode(bin) end))
+      assert_refused(bounded(fn -> Stream.decode(bin) end))
     end
   end
 
   test "the incremental stream decoder refuses it, whatever the chunking" do
     bin = stream(@depth, true)
 
-    assert_refused(timed(fn -> Stream.feed(Stream.decoder(), bin) end))
+    assert_refused(bounded(fn -> Stream.feed(Stream.decoder(), bin) end))
 
     result =
-      timed(fn ->
+      bounded(fn ->
         Enum.reduce_while(:binary.bin_to_list(bin), Stream.decoder(), fn byte, decoder ->
           case Stream.feed(decoder, <<byte>>) do
             {:ok, [], decoder} -> {:cont, decoder}
@@ -175,11 +180,11 @@ defmodule Arrow.Ipc.SharedSubtreeTest do
   test "File.decode/2 and File.reader/2 refuse it in the footer schema" do
     bin = file(@depth, true)
 
-    assert_refused(timed(fn -> IpcFile.decode(bin) end))
-    assert_refused(timed(fn -> IpcFile.reader(bin) end))
+    assert_refused(bounded(fn -> IpcFile.decode(bin) end))
+    assert_refused(bounded(fn -> IpcFile.reader(bin) end))
 
     reader = {fn offset, length -> {:ok, binary_part(bin, offset, length)} end, byte_size(bin)}
-    assert_refused(timed(fn -> IpcFile.reader(reader) end))
+    assert_refused(bounded(fn -> IpcFile.reader(reader) end))
   end
 
   test "metadata nested deeper than the decoder's limit is refused as well" do

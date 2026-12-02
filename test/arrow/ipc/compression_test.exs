@@ -87,6 +87,46 @@ defmodule Arrow.Ipc.CompressionTest do
     e.message
   end
 
+  @mib 1024 * 1024
+
+  # Runs `fun` in a process that the runtime kills when its heap and the
+  # binaries it refers to outgrow `bytes`, and returns its result. This
+  # is how "does not inflate the bomb" is tested: by what is allocated,
+  # which does not depend on how busy the machine is.
+  defp within_memory(bytes, fun) do
+    parent = self()
+    ref = make_ref()
+
+    limit = %{
+      size: div(bytes, :erlang.system_info(:wordsize)),
+      kill: true,
+      error_logger: false,
+      include_shared_binaries: true
+    }
+
+    {pid, monitor} =
+      :erlang.spawn_opt(fn -> send(parent, {ref, fun.()}) end, [:monitor, max_heap_size: limit])
+
+    receive do
+      {^ref, result} ->
+        Process.demonitor(monitor, [:flush])
+        result
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        flunk("outgrew #{bytes} bytes of memory, or failed: #{inspect(reason)}")
+    end
+  end
+
+  test "within_memory/2 notices a process that allocates more than it may" do
+    assert within_memory(@mib, fn -> :ok end) == :ok
+
+    assert_raise ExUnit.AssertionError, ~r/outgrew/, fn ->
+      within_memory(8 * @mib, fn ->
+        Enum.reduce(1..400, <<>>, fn _, acc -> <<acc::binary, 0::size(@mib)-unit(8)>> end)
+      end)
+    end
+  end
+
   # Runs `fun` and requires it to either return or raise Arrow.DecodeError.
   defp survives(fun) do
     fun.()
@@ -715,11 +755,9 @@ defmodule Arrow.Ipc.CompressionTest do
     test "a declared length far beyond the data fails fast" do
       data = frame(lz4: <<0x1F, "x", 1::16-little, 255, 10, 0x00>>)
 
-      {micros, message} =
-        :timer.tc(fn -> malformed(fn -> lz4(data, 0x7FFFFFFFFFFFFFFF) end) end)
-
+      # Refused from the lengths alone: nothing is allocated or inflated.
+      message = within_memory(@mib, fn -> malformed(fn -> lz4(data, 0x7FFFFFFFFFFFFFFF) end) end)
       assert message =~ "more than"
-      assert micros < 1_000_000
       # Plausible for the input size, yet still more than the data holds.
       assert malformed(fn -> lz4(data, 2000) end) =~ "holds 285"
     end
@@ -730,9 +768,10 @@ defmodule Arrow.Ipc.CompressionTest do
       block = <<0x1F, "x", 1::16-little, extension::binary, 0, 0x00>>
       bomb = frame(List.duplicate({:lz4, block}, 16), 0x60, 0x70)
 
-      {micros, message} = :timer.tc(fn -> malformed(fn -> lz4(bomb, 100_000) end) end)
+      # The megabyte of input and the 100,000 bytes allowed, not the
+      # 240 MB the blocks describe.
+      message = within_memory(8 * @mib, fn -> malformed(fn -> lz4(bomb, 100_000) end) end)
       assert message =~ "more data than its declared length"
-      assert micros < 1_000_000
     end
   end
 
@@ -800,11 +839,12 @@ defmodule Arrow.Ipc.CompressionTest do
       bomb = IO.iodata_to_binary(apply(:zstd, :compress, [:binary.copy(<<0>>, 20_000_000)]))
       assert byte_size(bomb) < 10_000
 
-      {micros, message} =
-        :timer.tc(fn -> malformed(fn -> inflate(:ZSTD, bomb, 1_000_000) end) end)
+      # A megabyte is allowed (and at most one 128 KiB chunk more comes
+      # out before that is noticed), not the 20 MB.
+      message =
+        within_memory(8 * @mib, fn -> malformed(fn -> inflate(:ZSTD, bomb, 1_000_000) end) end)
 
       assert message =~ "more data than its declared length"
-      assert micros < 1_000_000
     end
   end
 

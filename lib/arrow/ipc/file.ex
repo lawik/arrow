@@ -36,9 +36,9 @@ defmodule Arrow.Ipc.File do
 
   ## Whole files
 
-  `encode/3` and `decode/2` work on a complete file held in memory.
-  `encode_to_iodata/3` returns the same bytes as iodata that references
-  the batches' own buffers, for `File.write/2`; `encode/3` flattens it,
+  `encode/4` and `decode/2` work on a complete file held in memory.
+  `encode_to_iodata/4` returns the same bytes as iodata that references
+  the batches' own buffers, for `File.write/2`; `encode/4` flattens it,
   which is exactly one copy of the output.
 
   ## Random access
@@ -92,7 +92,7 @@ defmodule Arrow.Ipc.File do
   given up front or written with `write_dictionary/4`, as long as every
   dictionary of the schema is written before the first batch. A
   dictionary can be extended later, between batches, with a delta
-  (`delta: true`). `Arrow.Ipc.Stream.writer/2` has the same functions.
+  (`delta: true`). `Arrow.Ipc.Stream.writer/3` has the same functions.
 
   A file whose writer never reached `finish/1` (power was lost, say) has
   no footer and cannot be opened as a file. Its contents are not lost:
@@ -113,7 +113,9 @@ defmodule Arrow.Ipc.File do
     one registry for the whole file: each dictionary with all its deltas
     (`Arrow.Array.concat/1`). A delta for an id without a dictionary is
     `:malformed`, as are dictionary Blocks that overlap one another (a
-    Block that is listed twice is read once).
+    Block that is listed twice is read once) and record batch Blocks that
+    overlap or repeat: what a file makes a reader do is bounded by its
+    size.
   - The Schema appears once in the inline stream prefix and again in
     the Footer. Reading uses *only* the Footer's copy — the inline
     stream prefix is never parsed — and does not cross-check the two.
@@ -121,7 +123,11 @@ defmodule Arrow.Ipc.File do
     marker, are read like the current ones, as in `Arrow.Ipc.Stream`.
     The writers only write the current framing.
   - Compressed bodies (`LZ4_FRAME`, `ZSTD`) are decompressed on reading,
-    as in `Arrow.Ipc.Stream`; nothing is compressed on writing.
+    and written with the `:compression` option of the encoders and the
+    writer, both as in `Arrow.Ipc.Stream` (see "Compression" there). The
+    footer records every body at the length it has in the file, so
+    random access works the same on a compressed file: `read_batch/2`
+    reads and decompresses one message.
 
   ## Errors
 
@@ -185,25 +191,43 @@ defmodule Arrow.Ipc.File do
   registry into a complete Arrow IPC file, as iodata that references the
   buffers of `batches` and `dictionaries` directly.
 
-  Raises `ArgumentError` under the conditions of
-  `Arrow.Ipc.Stream.encode_to_iodata/3`.
+  Takes the options of `Arrow.Ipc.Stream.encode_to_iodata/4`
+  (`:compression`, `:compression_level`), also in the place of the
+  dictionaries when there are none, and raises `ArgumentError` under the
+  same conditions.
   """
-  @spec encode_to_iodata(Arrow.schema(), [Arrow.record_batch()], dictionaries()) :: iodata()
-  def encode_to_iodata(%{fields: _, metadata: _} = schema, batches, dictionaries \\ %{})
-      when is_list(batches) and is_map(dictionaries) do
+  @spec encode_to_iodata(
+          Arrow.schema(),
+          [Arrow.record_batch()],
+          dictionaries() | [Stream.encode_option()],
+          [Stream.encode_option()]
+        ) :: iodata()
+  def encode_to_iodata(
+        %{fields: _, metadata: _} = schema,
+        batches,
+        dictionaries \\ %{},
+        opts \\ []
+      )
+      when is_list(batches) do
+    {dictionaries, opts} = Stream.encode_args!(dictionaries, opts)
     Stream.validate_dictionaries!(schema, dictionaries)
-    {head, writer} = writer(schema, dictionaries)
+    {head, writer} = writer(schema, dictionaries, opts)
     {frames, writer} = Enum.map_reduce(batches, writer, &write_batch(&2, &1))
     [head, frames, finish(writer)]
   end
 
   @doc """
-  Like `encode_to_iodata/3`, flattened into a binary. This is the only
-  copy of the data the encoder makes.
+  Like `encode_to_iodata/4`, flattened into a binary. Without
+  compression this is the only copy of the data the encoder makes.
   """
-  @spec encode(Arrow.schema(), [Arrow.record_batch()], dictionaries()) :: binary()
-  def encode(schema, batches, dictionaries \\ %{}),
-    do: IO.iodata_to_binary(encode_to_iodata(schema, batches, dictionaries))
+  @spec encode(
+          Arrow.schema(),
+          [Arrow.record_batch()],
+          dictionaries() | [Stream.encode_option()],
+          [Stream.encode_option()]
+        ) :: binary()
+  def encode(schema, batches, dictionaries \\ %{}, opts \\ []),
+    do: IO.iodata_to_binary(encode_to_iodata(schema, batches, dictionaries, opts))
 
   @doc """
   Parses an Arrow IPC file binary into `{:ok, %{schema:, dictionaries:,
@@ -411,16 +435,24 @@ defmodule Arrow.Ipc.File do
   magic, the schema and the given `dictionaries` — and a writer for the
   rest.
 
+  The options are those of `Arrow.Ipc.Stream.encode_to_iodata/4`
+  (`:compression`, `:compression_level`), given the same way; they apply
+  to every dictionary and batch written through the writer.
+
   Raises `ArgumentError` when a dictionary does not pass
-  `Arrow.validate/2` or no field of the schema uses its id.
+  `Arrow.validate/2` or no field of the schema uses its id, and for an
+  invalid option.
   """
-  @spec writer(Arrow.schema(), dictionaries()) :: {iodata(), writer()}
-  def writer(%{fields: _, metadata: _} = schema, dictionaries \\ %{})
-      when is_map(dictionaries) do
+  @spec writer(Arrow.schema(), dictionaries() | [Stream.encode_option()], [
+          Stream.encode_option()
+        ]) :: {iodata(), writer()}
+  def writer(%{fields: _, metadata: _} = schema, dictionaries \\ %{}, opts \\ []) do
+    {dictionaries, opts} = Stream.encode_args!(dictionaries, opts)
     {schema_frame, schema_size} = Stream.schema_message_frame(schema)
 
     writer = %{
       schema: schema,
+      opts: opts,
       offset: byte_size(@magic) + schema_size,
       dictionaries: [],
       batches: [],
@@ -457,7 +489,9 @@ defmodule Arrow.Ipc.File do
   @spec write_dictionary(writer(), non_neg_integer(), Arrow.Array.t(), delta: boolean()) ::
           {iodata(), writer()}
   def write_dictionary(%{schema: schema, written: written} = writer, id, values, opts \\ []) do
-    case {Stream.delta_option!(opts), is_map_key(written, id)} do
+    delta? = Stream.delta_option!(opts)
+
+    case {delta?, is_map_key(written, id)} do
       {false, true} ->
         raise ArgumentError,
               "dictionary #{id} has already been written; the Arrow file format does not " <>
@@ -471,8 +505,7 @@ defmodule Arrow.Ipc.File do
         :ok
     end
 
-    {frame, meta_len, body_len} =
-      Stream.dictionary_batch_message_frame(id, values, schema, opts)
+    {frame, meta_len, body_len} = Stream.dictionary_frame(id, values, schema, delta?, writer.opts)
 
     block = %{offset: writer.offset, metaDataLength: meta_len, bodyLength: body_len}
 
@@ -498,7 +531,7 @@ defmodule Arrow.Ipc.File do
   def write_batch(%{schema: schema, missing: missing} = writer, batch) do
     Stream.check_dictionaries_written!(missing)
     Stream.check_batch_schema!(batch, schema)
-    {frame, meta_len, body_len} = Stream.record_batch_message_frame(batch)
+    {frame, meta_len, body_len} = Stream.record_batch_frame(batch, writer.opts)
     block = %{offset: writer.offset, metaDataLength: meta_len, bodyLength: body_len}
 
     {frame,
@@ -593,6 +626,11 @@ defmodule Arrow.Ipc.File do
     %{schema: schema, dictionaries: dictionaries, batches: batches} =
       Metadata.decode_footer(footer)
 
+    # A footer Block costs 24 bytes and may point at a message of any
+    # size. Batches that share bytes would let a small file ask for any
+    # amount of work, most of all when the shared message is compressed.
+    check_disjoint!(sorted_blocks(batches), 0, "record batch")
+
     {:ok,
      Map.merge(reader, %{
        schema: schema,
@@ -677,6 +715,28 @@ defmodule Arrow.Ipc.File do
     |> Map.new(fn {id, pieces} ->
       {id, Stream.concat_dictionary(id, Enum.reverse(pieces), opts)}
     end)
+    |> check_inner_indices!(reader)
+  end
+
+  # A dictionary whose values hold dictionary columns of their own is
+  # read before the registry exists. At the :full level the indices of
+  # those columns are checked here, once it does.
+  defp check_inner_indices!(dictionaries, %{opts: opts, schema: schema}) do
+    if opts[:validate] == :full do
+      Enum.each(dictionaries, &check_inner_indices!(&1, dictionaries, schema))
+    end
+
+    dictionaries
+  end
+
+  defp check_inner_indices!({id, values}, dictionaries, schema) do
+    field = Arrow.value_field(Arrow.find_by_dictionary_id(schema, id))
+    opts = [level: :full, dictionaries: dictionaries, field: field]
+
+    with [_ | _] <- Stream.dictionary_ids(%{fields: field.children, metadata: %{}}),
+         {:error, reason} <- Arrow.validate(values, opts) do
+      malformed!("dictionary #{id}: " <> reason)
+    end
   end
 
   # A Block that is listed more than once is read once. The others must
@@ -685,29 +745,30 @@ defmodule Arrow.Ipc.File do
   # however many Blocks the footer lists.
   defp distinct_blocks!(blocks) do
     blocks = Enum.uniq(blocks)
-
-    blocks
-    |> Enum.filter(&match?(%{offset: offset} when is_integer(offset), &1))
-    |> Enum.sort_by(& &1.offset)
-    |> check_disjoint!(0)
-
+    check_disjoint!(sorted_blocks(blocks), 0, "dictionary")
     blocks
   end
 
-  defp check_disjoint!([], _previous_end), do: :ok
+  defp sorted_blocks(blocks) do
+    blocks
+    |> Enum.filter(&match?(%{offset: offset} when is_integer(offset), &1))
+    |> Enum.sort_by(& &1.offset)
+  end
 
-  defp check_disjoint!([%{offset: offset} | _], previous_end) when offset < previous_end,
-    do: malformed!("the dictionary Blocks of the file overlap at offset #{offset}")
+  defp check_disjoint!([], _previous_end, _kind), do: :ok
+
+  defp check_disjoint!([%{offset: offset} | _], previous_end, kind) when offset < previous_end,
+    do: malformed!("the #{kind} Blocks of the file overlap at offset #{offset}")
 
   # A Block with lengths that are not numbers is refused when it is read.
-  defp check_disjoint!([%{offset: offset} = block | blocks], previous_end) do
+  defp check_disjoint!([%{offset: offset} = block | blocks], previous_end, kind) do
     case block do
       %{metaDataLength: meta_len, bodyLength: body_len}
       when is_integer(meta_len) and is_integer(body_len) and meta_len >= 0 and body_len >= 0 ->
-        check_disjoint!(blocks, offset + meta_len + body_len)
+        check_disjoint!(blocks, offset + meta_len + body_len, kind)
 
       _ ->
-        check_disjoint!(blocks, previous_end)
+        check_disjoint!(blocks, previous_end, kind)
     end
   end
 

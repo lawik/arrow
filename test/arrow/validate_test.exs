@@ -282,6 +282,156 @@ defmodule Arrow.ValidateTest do
     end
   end
 
+  describe "UTF-8" do
+    # "é" is <<0xC3, 0xA9>>; 0xFF never occurs in UTF-8.
+    defp string_array(type, sizes, values, attrs \\ []) do
+      offsets =
+        if type.name == :utf8,
+          do: Buffer.pack_int32_offsets(sizes),
+          else: Buffer.pack_int64_offsets(sizes)
+
+      Array.new(type, [length: length(sizes), offsets: offsets, values: values] ++ attrs)
+    end
+
+    test "the full level checks the values of :utf8 and :large_utf8 arrays" do
+      for type <- [Type.utf8(), Type.large_utf8()] do
+        good = string_array(type, [1, 2, 0, 4, 3], "aé🙂日")
+        assert :ok = Arrow.validate(good, level: :full)
+
+        bad = string_array(type, [1, 2, 1], <<"a", 0xC3, 0xA9, 0xFF>>)
+        assert :ok = Arrow.validate(bad)
+        assert error(bad, level: :full) == "the value at slot 2 is not valid UTF-8"
+
+        # Truncated, overlong, a surrogate, beyond U+10FFFF.
+        for bytes <- [
+              <<0xE6, 0x97>>,
+              <<0xC0, 0x80>>,
+              <<0xED, 0xA0, 0x80>>,
+              <<0xF4, 0x90, 0x80, 0x80>>
+            ] do
+          array = string_array(type, [2, byte_size(bytes), 1], "ok" <> bytes <> "!")
+          assert error(array, level: :full) == "the value at slot 1 is not valid UTF-8"
+        end
+      end
+    end
+
+    test "every slot must be valid on its own: an offset inside a character is not" do
+      # The bytes are one valid string; slots 1 and 2 are each half of "é".
+      array = string_array(Type.utf8(), [1, 1, 1, 1], "aéb")
+      assert String.valid?(array.values)
+      assert :ok = Arrow.validate(array)
+      assert error(array, level: :full) == "the value at slot 1 is not valid UTF-8"
+
+      # Empty slots at such an offset are valid; the ones around them are not.
+      array = string_array(Type.utf8(), [1, 0, 1], "é")
+      assert error(array, level: :full) == "the value at slot 0 is not valid UTF-8"
+    end
+
+    test "empty slots at the end of the values, and empty arrays" do
+      assert :ok = Arrow.validate(string_array(Type.utf8(), [2, 0, 0], "é"), level: :full)
+      assert :ok = Arrow.validate(string_array(Type.utf8(), [0, 0], ""), level: :full)
+      assert :ok = Arrow.validate(string_array(Type.utf8(), [], ""), level: :full)
+      assert :ok = Arrow.validate(string_array(Type.large_utf8(), [], <<0xFF>>), level: :full)
+    end
+
+    test "the bytes under a null slot may be anything" do
+      values = <<"a", 0xFF, 0xC3, "b", 0xA9>>
+      # Slots: "a", null (0xFF 0xC3), "b", null (0xA9).
+      array =
+        string_array(Type.utf8(), [1, 2, 1, 1], values, null_count: 2, validity: <<0b0101>>)
+
+      assert :ok = Arrow.validate(array, level: :full)
+      assert Array.to_list(array) == ["a", nil, "b", nil]
+
+      # The same bytes with slot 1 valid.
+      array =
+        string_array(Type.utf8(), [1, 2, 1, 1], values, null_count: 1, validity: <<0b0111>>)
+
+      assert error(array, level: :full) == "the value at slot 1 is not valid UTF-8"
+
+      # A bitmap is only consulted when the array says it has nulls.
+      array =
+        string_array(Type.utf8(), [1, 2, 1, 1], values, null_count: 0, validity: <<0b0101>>)
+
+      assert error(array, level: :full) =~ "null_count is 0"
+    end
+
+    test "only the values the offsets span are looked at" do
+      whole = string_array(Type.utf8(), [1, 1, 3, 1], <<0xFF, "a", "bcd", 0xFE>>)
+      assert error(whole, level: :full) == "the value at slot 0 is not valid UTF-8"
+      assert :ok = Arrow.validate(Array.slice(whole, 1, 2), level: :full)
+
+      assert error(Array.slice(whole, 2, 2), level: :full) ==
+               "the value at slot 1 is not valid UTF-8"
+    end
+
+    test ":binary values are bytes, and are not checked" do
+      array =
+        Array.new(Type.binary(),
+          length: 1,
+          offsets: Buffer.pack_int32_offsets([2]),
+          values: <<0xFF, 0xFE>>
+        )
+
+      assert :ok = Arrow.validate(array, level: :full)
+    end
+
+    test "nested, in dictionaries, and named by column" do
+      bad = string_array(Type.utf8(), [1, 1], <<"a", 0xFF>>)
+      field = Arrow.field("tags", Type.list(), children: [Arrow.field("item", Type.utf8())])
+
+      list =
+        Array.new(Type.list(), length: 1, offsets: Buffer.pack_int32_offsets([2]), values: bad)
+
+      batch = batch([Arrow.field("n", Type.int32()), field], [int32([1]), list])
+      assert :ok = Arrow.validate(batch)
+
+      assert error(batch, level: :full) ==
+               ~s|column 1 ("tags"): list child: the value at slot 1 is not valid UTF-8|
+
+      # The values of a dictionary are validated as the array they are.
+      assert error(bad, level: :full, field: Arrow.value_field(dict_field())) =~ "slot 1"
+    end
+
+    test "the work is linear in the size of the array" do
+      strings = fn count -> utf8(List.duplicate("naïve café", count)) end
+
+      cost = fn array ->
+        reductions(fn -> assert :ok = Arrow.validate(array, level: :full) end)
+      end
+
+      small = cost.(strings.(2_000))
+      large = cost.(strings.(32_000))
+      assert large < small * 24
+
+      # Also when invalid bytes under nulls send it down the slot-by-slot path.
+      nulls = fn count ->
+        string_array(Type.utf8(), List.duplicate(2, count), :binary.copy(<<"a", 0xFF>>, count),
+          null_count: count,
+          validity: :binary.copy(<<0>>, div(count + 7, 8))
+        )
+      end
+
+      small = cost.(nulls.(2_000))
+      large = cost.(nulls.(32_000))
+      assert large < small * 24
+    end
+
+    defp reductions(fun) do
+      parent = self()
+
+      spawn_link(fn ->
+        {:reductions, before} = Process.info(self(), :reductions)
+        fun.()
+        {:reductions, later} = Process.info(self(), :reductions)
+        send(parent, {:reductions, later - before})
+      end)
+
+      assert_receive {:reductions, count}, 30_000
+      count
+    end
+  end
+
   describe "children" do
     test "list child is validated against the child field" do
       field = Arrow.field("l", Type.list(), children: [Arrow.field("item", Type.int64())])
