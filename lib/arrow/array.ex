@@ -82,9 +82,9 @@ defmodule Arrow.Array do
 
   `at/3` reads one slot, `slice/3` takes a zero-copy range of slots,
   `reduce/4` and `stream/2` walk a column without building the whole
-  list, and `copy/1` detaches an array from the (possibly much larger)
-  binary it was decoded from. `dictionary_from_list/3` dictionary-encodes
-  a list of values.
+  list, `concat/1` joins arrays end to end, and `copy/1` detaches an
+  array from the (possibly much larger) binary it was decoded from.
+  `dictionary_from_list/3` dictionary-encodes a list of values.
 
   `:floating_point` slots that hold NaN or an infinity, which BEAM floats
   cannot represent, are the atoms `:nan`, `:infinity` and `:neg_infinity`,
@@ -108,7 +108,7 @@ defmodule Arrow.Array do
       }
   """
 
-  import Bitwise, only: [>>>: 2]
+  import Bitwise, only: [>>>: 2, <<<: 2, &&&: 2, |||: 2]
 
   alias Arrow.{Buffer, Type}
 
@@ -1212,6 +1212,256 @@ defmodule Arrow.Array do
 
       :struct ->
         %{a | children: Enum.map(a.children, &(&1 |> slice(0, n) |> copy()))}
+    end
+  end
+
+  @doc """
+  Concatenates a non-empty list of arrays of one type into a single
+  array: the slots of the first, then those of the second, and so on.
+
+      iex> a = Arrow.Array.from_list(Arrow.Type.utf8(), ["a", nil])
+      iex> b = Arrow.Array.from_list(Arrow.Type.utf8(), ["bc"])
+      iex> Arrow.Array.concat([a, b])
+      %{
+        type: %{name: :utf8},
+        length: 3,
+        null_count: 1,
+        validity: <<0b101>>,
+        offsets: <<0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0>>,
+        values: "abc"
+      }
+
+  Every layout is supported, nested ones recursively. Dictionary-encoded
+  columns are concatenated when they use the same dictionary id: the
+  result is the concatenation of their indices, to be read with the same
+  dictionary.
+
+  The work and the memory are linear in the size of the result: each
+  buffer of the result is assembled as iodata out of the inputs' buffers
+  and flattened once. Inputs may be slices (offsets that do not start at
+  zero, shared values buffers); the result is compact, its offsets start
+  at zero and it references none of the inputs' buffers. `validity` is
+  `nil` when no input has nulls. A list of one array is returned as it
+  is, as is the one array that has slots when the others of a
+  non-nested type are empty.
+
+  Raises `ArgumentError` when the list is empty, when the arrays are not
+  all of the same type (for nested arrays: all the way down), when
+  dictionary-encoded columns use different dictionary ids, and when the
+  32-bit offsets of the result would overflow (`:utf8`, `:binary`,
+  `:list`, `:map`; use the `large_` types). The inputs are expected to
+  pass `Arrow.validate/2`, and the result then does, at the `:full`
+  level too.
+  """
+  @spec concat([t(), ...]) :: t()
+  def concat([%{} = array]), do: array
+
+  def concat([%{dictionary_id: id, indices: _} = first | _] = arrays) do
+    indices =
+      Enum.map(arrays, fn
+        %{dictionary_id: ^id, indices: indices} -> indices
+        other -> concat_mismatch!(first, other)
+      end)
+
+    %{dictionary_id: id, indices: concat(indices)}
+  end
+
+  def concat([%{type: type} = first | rest] = arrays) do
+    Enum.each(rest, fn
+      %{type: ^type} -> :ok
+      other -> concat_mismatch!(first, other)
+    end)
+
+    layout = Type.layout(type)
+
+    # The children of an empty nested array still have a type to check;
+    # an empty array without children has nothing to contribute.
+    case nested_layout?(layout) || Enum.reject(arrays, &(&1.length == 0)) do
+      true -> concat_layout(layout, type, arrays)
+      [] -> first
+      [array] -> array
+      arrays -> concat_layout(layout, type, arrays)
+    end
+  end
+
+  def concat(other) do
+    raise ArgumentError,
+          "concat/1 takes a non-empty list of arrays, got #{inspect(other, limit: 5)}"
+  end
+
+  defp nested_layout?(layout), do: layout in [:list, :fixed_size_list, :struct]
+
+  defp concat_layout(:null, _type, arrays), do: null(sum_of(arrays, :length))
+
+  defp concat_layout(layout, type, arrays) do
+    null_count = sum_of(arrays, :null_count)
+
+    array = %{
+      type: type,
+      length: sum_of(arrays, :length),
+      null_count: null_count,
+      validity: concat_validity(arrays, null_count)
+    }
+
+    case layout do
+      :bool ->
+        Map.put(array, :values, concat_bits(Enum.map(arrays, &{&1.values, &1.length})))
+
+      :fixed_width ->
+        width = Type.byte_width(type)
+        values = Enum.map(arrays, &binary_part(&1.values, 0, &1.length * width))
+        Map.put(array, :values, IO.iodata_to_binary(values))
+
+      :variable_binary ->
+        {offsets, ranges} = concat_offsets(type, arrays)
+
+        values =
+          Enum.zip_with(arrays, ranges, fn a, {first, count} ->
+            binary_part(a.values, first, count)
+          end)
+
+        Map.merge(array, %{offsets: offsets, values: IO.iodata_to_binary(values)})
+
+      :list ->
+        {offsets, ranges} = concat_offsets(type, arrays)
+
+        children =
+          Enum.zip_with(arrays, ranges, fn a, {first, count} -> slice(a.values, first, count) end)
+
+        Map.merge(array, %{offsets: offsets, values: concat(children)})
+
+      :fixed_size_list ->
+        children = Enum.map(arrays, &slice(&1.values, 0, &1.length * type.list_size))
+        Map.put(array, :values, concat(children))
+
+      :struct ->
+        Map.put(array, :children, concat_members(arrays))
+    end
+  end
+
+  # The members of struct arrays, concatenated member by member.
+  defp concat_members([%{children: first} | _] = arrays) do
+    members = Kernel.length(first)
+
+    arrays
+    |> Enum.map(fn
+      %{children: children, length: n} when Kernel.length(children) == members ->
+        Enum.map(children, &slice(&1, 0, n))
+
+      %{children: children} ->
+        raise ArgumentError,
+              "cannot concatenate :struct arrays with #{members} and " <>
+                "#{Kernel.length(children)} members"
+    end)
+    |> Enum.zip_with(& &1)
+    |> Enum.map(&concat/1)
+  end
+
+  defp sum_of(arrays, key), do: Enum.reduce(arrays, 0, &(Map.fetch!(&1, key) + &2))
+
+  @spec concat_mismatch!(term(), term()) :: no_return()
+  defp concat_mismatch!(a, b) do
+    raise ArgumentError,
+          "cannot concatenate arrays of different types: #{concat_label(a)} and " <>
+            concat_label(b)
+  end
+
+  defp concat_label(%{dictionary_id: id}), do: "a column of dictionary #{inspect(id)}"
+  defp concat_label(%{type: type}), do: inspect(type)
+  defp concat_label(other), do: inspect(other, limit: 5)
+
+  defp concat_validity(_arrays, 0), do: nil
+
+  defp concat_validity(arrays, _null_count) do
+    concat_bits(
+      Enum.map(arrays, fn
+        %{null_count: 0, length: n} -> {nil, n}
+        %{validity: validity, length: n} -> {validity, n}
+      end)
+    )
+  end
+
+  # Joins LSB-first bitmaps, given as `{bitmap, bits}` with `nil` for a
+  # bitmap of ones. The output is built as iodata: whole bytes are taken
+  # from an input as they are while the output is at a byte boundary;
+  # otherwise the input is shifted into place as one little-endian
+  # integer (see `Arrow.Buffer.slice_bitmap/3`). `carry` holds the
+  # `carry_bits` (0..7) bits that do not fill a byte yet.
+  defp concat_bits(bitmaps) do
+    case Enum.reduce(bitmaps, {[], 0, 0}, &append_bits/2) do
+      {acc, _carry, 0} -> IO.iodata_to_binary(acc)
+      {acc, carry, _carry_bits} -> IO.iodata_to_binary([acc, carry])
+    end
+  end
+
+  defp append_bits({_bitmap, 0}, acc), do: acc
+
+  defp append_bits({bitmap, n}, {acc, _carry, 0}) do
+    bytes = n >>> 3
+
+    whole =
+      if bitmap, do: binary_part(bitmap, 0, bytes), else: :binary.copy(<<0xFF>>, bytes)
+
+    case n &&& 7 do
+      0 ->
+        {[acc, whole], 0, 0}
+
+      bits ->
+        last = if bitmap, do: :binary.at(bitmap, bytes), else: 0xFF
+        {[acc, whole], last &&& (1 <<< bits) - 1, bits}
+    end
+  end
+
+  defp append_bits({bitmap, n}, {acc, carry, carry_bits}) do
+    ones = (1 <<< n) - 1
+
+    bits =
+      case bitmap do
+        nil ->
+          ones
+
+        _ ->
+          in_bytes = (n + 7) >>> 3
+          <<bits::little-size(^in_bytes)-unit(8)>> = binary_part(bitmap, 0, in_bytes)
+          bits &&& ones
+      end
+
+    bits = carry ||| bits <<< carry_bits
+    out_bytes = (n + carry_bits) >>> 3
+
+    {[acc, <<bits::little-size(out_bytes)-unit(8)>>], bits >>> (out_bytes * 8),
+     n + carry_bits &&& 7}
+  end
+
+  # The offsets buffer of the concatenation, starting at zero, and for
+  # each input the `{first, count}` range of its values buffer (or child
+  # array) that its offsets span.
+  defp concat_offsets(type, arrays) do
+    kind = offset_kind(type)
+    width = offset_width(type)
+    bits = width * 8
+
+    {offsets, ranges, total} =
+      Enum.reduce(arrays, {[<<0::size(bits)>>], [], 0}, fn
+        %{length: 0}, {offsets, ranges, base} ->
+          {offsets, [{0, 0} | ranges], base}
+
+        %{length: n, offsets: own}, {offsets, ranges, base} ->
+          first = Buffer.primitive_at(own, kind, 0)
+          count = Buffer.primitive_at(own, kind, n) - first
+          ends = shift_offsets(binary_part(own, width, n * width), base - first, bits)
+          {[offsets, ends], [{first, count} | ranges], base + count}
+      end)
+
+    check_offsets!(total, bits)
+    {IO.iodata_to_binary(offsets), :lists.reverse(ranges)}
+  end
+
+  defp shift_offsets(offsets, 0, _bits), do: offsets
+
+  defp shift_offsets(offsets, delta, bits) do
+    for <<offset::little-signed-size(^bits) <- offsets>>, into: <<>> do
+      <<offset + delta::little-size(bits)>>
     end
   end
 

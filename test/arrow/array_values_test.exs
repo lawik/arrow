@@ -6,7 +6,7 @@ defmodule Arrow.ArrayValuesTest do
   @moduledoc """
   The value-level API of `Arrow.Array`: `from_list/2`,
   `dictionary_from_list/3`, `to_list/2`, `at/3`, `slice/3`, `reduce/4`,
-  `stream/2` and `copy/1`.
+  `stream/2`, `copy/1` and `concat/1`.
 
   The round-trip tests are generated deterministically: every type gets
   value lists of several lengths (around the 8-slot bitmap byte boundary
@@ -860,6 +860,219 @@ defmodule Arrow.ArrayValuesTest do
         end)
 
       assert micros < 10_000_000
+    end
+  end
+
+  ## ---------------------------------------------------------------------
+  ## concat
+  ## ---------------------------------------------------------------------
+
+  describe "concat/1" do
+    # Cuts `list` into consecutive pieces of the given sizes (cycled).
+    defp pieces([], _sizes), do: []
+
+    defp pieces(list, [size | sizes]) do
+      {piece, rest} = Enum.split(list, size)
+      [piece | pieces(rest, sizes ++ [size])]
+    end
+
+    defp assert_full_valid(array, type_or_field, label) do
+      opts =
+        case type_or_field do
+          %{children: _} = field -> [level: :full, field: field]
+          _type -> [level: :full]
+        end
+
+      assert Arrow.validate(array, opts) == :ok, label
+    end
+
+    test "to_list(concat(arrays)) is the concatenation of their lists, for every type" do
+      for {label, type, gen} <- cases(),
+          values <- value_lists(gen),
+          sizes <- [[1], [3, 0, 5], [8], [7, 9, 1], [600]] do
+        parts = pieces(values, sizes)
+
+        if parts != [] do
+          arrays = Enum.map(parts, &Array.from_list(type, &1))
+          result = Array.concat(arrays)
+
+          assert Array.to_list(result) == Enum.flat_map(arrays, &Array.to_list/1), label
+          assert Array.to_list(result) == values, label
+          assert Array.length(result) == length(values), label
+          assert Array.null_count(result) == Enum.count(values, &is_nil/1), label
+          assert_full_valid(result, type, label)
+        end
+      end
+    end
+
+    test "inputs may be slices: offsets that do not start at zero, shared buffers" do
+      for {label, type, gen} <- cases(), values <- value_lists(gen), length(values) >= 7 do
+        whole = Array.from_list(type, values)
+        n = length(values)
+
+        # Overlapping and out-of-order slices of one array, at offsets on
+        # and off byte boundaries.
+        ranges = [{3, n - 3}, {0, 5}, {1, 0}, {n - 2, 2}, {8, max(n - 16, 0)}, {0, n}]
+        ranges = Enum.filter(ranges, fn {offset, count} -> offset + count <= n end)
+        slices = Enum.map(ranges, fn {offset, count} -> Array.slice(whole, offset, count) end)
+        result = Array.concat(slices)
+
+        expected =
+          Enum.flat_map(ranges, fn {offset, count} -> Enum.slice(values, offset, count) end)
+
+        assert Array.to_list(result) == expected, label
+        assert_full_valid(result, type, label)
+      end
+    end
+
+    test "validity may be present on some inputs and absent on others" do
+      a = Array.from_list(Type.int16(), [1, 2, 3])
+      b = Array.from_list(Type.int16(), [nil, 5])
+      c = Array.from_list(Type.int16(), [6, 7, 8, 9, 10, 11, 12])
+
+      assert Array.concat([a, b, c]) ==
+               Array.from_list(Type.int16(), [1, 2, 3, nil, 5, 6, 7, 8, 9, 10, 11, 12])
+
+      # No nulls anywhere: no bitmap, even when an input carries one.
+      with_bitmap = %{a | validity: <<0b111>>}
+      assert %{validity: nil, null_count: 0} = Array.concat([with_bitmap, c])
+
+      # Junk in the bits of a bitmap past its array's length does not leak.
+      junk = %{b | validity: <<0b11111110>>}
+      assert Array.concat([junk, b, a]).validity == <<0b01111010>>
+    end
+
+    test "the result is compact and independent of its inputs" do
+      whole = Array.from_list(Type.utf8(), ["aa", "bbb", "c", "dddd"])
+      result = Array.concat([Array.slice(whole, 1, 2), Array.slice(whole, 3, 1)])
+
+      assert result == Array.from_list(Type.utf8(), ["bbb", "c", "dddd"])
+      assert :binary.referenced_byte_size(result.values) == byte_size(result.values)
+    end
+
+    test "one array, and one array among empty ones, is returned as it is" do
+      a = Array.from_list(Type.utf8(), ["a", nil])
+      empty = Array.from_list(Type.utf8(), [])
+
+      assert Array.concat([a]) === a
+      assert Array.concat([empty, a, empty]) === a
+      assert Array.concat([empty, empty]) == empty
+    end
+
+    test "null arrays" do
+      assert Array.concat([Array.null(2), Array.null(0), Array.null(5)]) == Array.null(7)
+    end
+
+    test "dictionary-encoded columns with one id: the indices are concatenated" do
+      {i1, dictionary} = Array.dictionary_from_list(Type.utf8(), ["a", "b", nil, "a"])
+      i2 = Array.from_list(Type.int32(), [1, 1, 0])
+      result = Array.concat([Array.dictionary(3, i1), Array.dictionary(3, i2)])
+
+      assert %{dictionary_id: 3, indices: %{length: 7, null_count: 1}} = result
+      assert Array.to_list(result, %{3 => dictionary}) == ["a", "b", nil, "a", "b", "b", "a"]
+      assert Arrow.validate(result, level: :full, dictionaries: %{3 => dictionary}) == :ok
+
+      assert_raise ArgumentError, ~r/different types/, fn ->
+        Array.concat([Array.dictionary(3, i1), Array.dictionary(4, i2)])
+      end
+
+      assert_raise ArgumentError, ~r/different types/, fn ->
+        Array.concat([Array.dictionary(3, i1), i2])
+      end
+    end
+
+    test "dictionary-encoded children of nested arrays" do
+      indices = fn values -> Array.dictionary(0, Array.from_list(Type.int8(), values)) end
+
+      list = fn lists ->
+        Array.new(Type.list(),
+          length: length(lists),
+          offsets: Arrow.Buffer.pack_int32_offsets(Enum.map(lists, &length/1)),
+          values: indices.(List.flatten(lists))
+        )
+      end
+
+      dictionaries = %{0 => Array.from_list(Type.utf8(), ["x", "y"])}
+      result = Array.concat([list.([[0, 1], []]), list.([[1]]), list.([[nil, 0]])])
+
+      assert Array.to_list(result, dictionaries) == [["x", "y"], [], ["y"], [nil, "x"]]
+    end
+
+    test "a type mismatch raises, at any depth" do
+      assert_raise ArgumentError, ~r/different types.*bit_width: 32.*bit_width: 64/s, fn ->
+        Array.concat([Array.from_list(Type.int32(), [1]), Array.from_list(Type.int64(), [1])])
+      end
+
+      assert_raise ArgumentError, ~r/different types/, fn ->
+        Array.concat([
+          Array.from_list(Type.timestamp(:second), [1]),
+          Array.from_list(Type.timestamp(:millisecond), [1])
+        ])
+      end
+
+      ints = field(Type.list(), [Arrow.field("item", Type.int32())])
+      strings = field(Type.list(), [Arrow.field("item", Type.utf8())])
+
+      # Also when the mismatching array is empty.
+      for strings_values <- [[["a"]], []] do
+        assert_raise ArgumentError, ~r/different types/, fn ->
+          Array.concat([Array.from_list(ints, [[1]]), Array.from_list(strings, strings_values)])
+        end
+      end
+
+      one = field(Type.struct(), [Arrow.field("a", Type.int32())])
+      none = field(Type.struct(), [])
+
+      assert_raise ArgumentError, ~r/members/, fn ->
+        Array.concat([Array.from_list(one, [[1]]), Array.from_list(none, [[]])])
+      end
+    end
+
+    test "an empty list, and something that is not a list of arrays, raises" do
+      assert_raise ArgumentError, ~r/non-empty list/, fn -> Array.concat([]) end
+      assert_raise ArgumentError, ~r/non-empty list/, fn -> Array.concat([1, 2]) end
+      assert_raise ArgumentError, ~r/non-empty list/, fn -> Array.concat(Array.null(1)) end
+    end
+
+    test "32-bit offsets that would overflow raise" do
+      big = 0x4000_0000
+      # Two arrays that each claim a gigabyte of values, without holding
+      # it: the offsets are all concat/1 looks at before it gives up.
+      array = %{
+        type: Type.utf8(),
+        length: 1,
+        null_count: 0,
+        validity: nil,
+        offsets: <<0::32, big::little-32>>,
+        values: <<>>
+      }
+
+      assert_raise ArgumentError, ~r/large_ variant/, fn -> Array.concat([array, array]) end
+    end
+
+    test "the work is linear in the size of the result" do
+      type = Type.utf8()
+
+      part =
+        Array.from_list(type, for(i <- 1..200, do: if(rem(i, 7) == 0, do: nil, else: "v#{i}")))
+
+      # 7 slots off a byte boundary, so every bitmap is shifted.
+      part = Array.slice(part, 1, 199)
+
+      cost = fn count ->
+        arrays = List.duplicate(part, count)
+        :erlang.garbage_collect()
+        {:reductions, before} = Process.info(self(), :reductions)
+        result = Array.concat(arrays)
+        {:reductions, after_} = Process.info(self(), :reductions)
+        assert result.length == 199 * count
+        after_ - before
+      end
+
+      small = cost.(200)
+      large = cost.(1600)
+      # 8 times the input: 8 times the work, not 64 times.
+      assert large < small * 16, "#{small} reductions for 200 arrays, #{large} for 1600"
     end
   end
 end

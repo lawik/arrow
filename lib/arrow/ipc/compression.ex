@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 defmodule Arrow.Ipc.Compression do
-  # Decode side of Arrow IPC body compression (`BodyCompressionMethod.BUFFER`).
+  # Arrow IPC body compression (`BodyCompressionMethod.BUFFER`), both ways.
   #
   # Every buffer of a compressed body is compressed on its own. Its bytes are
   # an 8-byte little-endian int64 uncompressed length followed by the
@@ -43,6 +43,38 @@ defmodule Arrow.Ipc.Compression do
   # in a buffer's prefix (ZSTD may overshoot by one 128 KiB output chunk
   # before it is noticed), nothing is allocated from a declared length, and
   # every malformed input raises Arrow.DecodeError (kind :malformed).
+  #
+  # Encode side: compress_body/3 takes the uncompressed buffers of a body
+  # in order and returns descriptors, the body as iodata and its length,
+  # in the shape Arrow.Ipc.Body.encode_to_iodata/1 produces them. Each
+  # buffer becomes its int64 length prefix plus either the compressed data
+  # or, when compressing does not make it smaller, the buffer itself
+  # (prefix -1), which is then referenced rather than copied.
+  #
+  # - ZSTD: :zstd.compress/2, which takes iodata, so nothing is flattened.
+  # - LZ4_FRAME: a pure-Elixir compressor (below) writing one standard
+  #   frame per buffer: independent blocks, no checksums besides the
+  #   header's, no content size, no dictionary. It is the usual greedy
+  #   single-pass LZ4: a hash of the next five bytes looks up the last
+  #   position that hashed alike, so the time is linear in the input.
+  #   (Five rather than four, as the reference compressor does on 64-bit
+  #   machines: on fixed-width columns of small values it finds the longer
+  #   matches.)
+  #
+  #   The match table is an :atomics array: the one structure on the BEAM
+  #   with O(1) in-place writes that is neither a process nor an ETS table
+  #   nor garbage on the heap. One table of at most 2^14 slots (128 KiB,
+  #   off heap) serves a whole compress_body/3 call. It is never cleared:
+  #   it holds positions, and a candidate is only believed after its bytes
+  #   were compared with the input, so a stale slot is merely a miss.
+  #
+  #   Memory: a buffer given as iodata is flattened once (a binary is used
+  #   as it is). Each block is compressed into one binary grown by
+  #   appending, so the peak is the input plus the compressed block, plus
+  #   the runtime's over-allocation of a growing binary (up to about twice
+  #   its size). A block that does not shrink is noticed before its
+  #   literals are copied and is emitted as a stored block that references
+  #   the input.
   @moduledoc false
 
   import Bitwise
@@ -63,6 +95,21 @@ defmodule Arrow.Ipc.Compression do
   @lz4_legacy_magic 0x184C2102
   # LZ4 cannot expand by more than a factor of 255.
   @lz4_max_ratio 255
+
+  # The frame's block maximum (BD byte ids 4..7).
+  @lz4_block_sizes [65_536, 262_144, 1_048_576, 4_194_304]
+  # The last five bytes of a block are literals and the last match starts
+  # at least twelve bytes before its end, so shorter blocks have no match.
+  @lz4_last_literals 5
+  @lz4_mf_limit 12
+  @lz4_max_offset 65_535
+  @lz4_max_table_bits 14
+  # Multiplicative hash of five bytes: the fifth is spread over the first
+  # four (a 32-bit word) with one factor and the result multiplied by the
+  # other. That one has 27 bits, so the product stays a small integer
+  # (below 2^59) on a 64-bit VM.
+  @lz4_hash_factor 0x4F1BBCD
+  @lz4_hash_fifth 0x9E3779
 
   @mask32 0xFFFFFFFF
   @prime1 2_654_435_761
@@ -463,6 +510,304 @@ defmodule Arrow.Ipc.Compression do
         <<acc::binary, :binary.copy(pattern, div(len, offset))::binary,
           binary_part(pattern, 0, rem(len, offset))::binary>>
     end
+  end
+
+  ## ---------------------------------------------------------------------
+  ## Encode: buffers
+  ## ---------------------------------------------------------------------
+
+  @typedoc """
+  A codec for `compress_body/3`: the lower-case names or the atoms of the
+  FlatBuffers `CompressionType` enum.
+  """
+  @type codec :: :lz4_frame | :zstd | :LZ4_FRAME | :ZSTD
+
+  @doc """
+  Compresses the buffers of an IPC message body (`BodyCompressionMethod.BUFFER`).
+
+  `buffers` are the uncompressed buffers in body order, each a binary or
+  iodata. Returns `{descriptors, body, body_length}`: one
+  `%{offset:, length:}` per buffer (the length is unpadded: prefix plus
+  data), the body as iodata with every buffer padded to 8 bytes, and the
+  body's length in bytes.
+
+  A zero-length buffer is written as nothing at all (length 0). A buffer
+  that compression does not make smaller is stored: prefix -1 followed by
+  the buffer as given, by reference.
+
+  Options: `:level`, the ZSTD compression level (an integer; default: the
+  library's own default). LZ4 has no levels and ignores it.
+
+  Raises `ArgumentError` for an unknown codec, and for ZSTD on an OTP
+  release without the `:zstd` module (before OTP 28).
+  """
+  @spec compress_body(codec(), [iodata()], keyword()) ::
+          {[buffer_desc()], iodata(), non_neg_integer()}
+  def compress_body(codec, buffers, opts \\ []) when is_list(buffers) and is_list(opts) do
+    sized = Enum.map(buffers, &{&1, IO.iodata_length(&1)})
+    compress = compressor(codec, sized, opts)
+
+    {descs, body, total} =
+      Enum.reduce(sized, {[], [], 0}, fn
+        {_buffer, 0}, {descs, body, off} ->
+          {[%{offset: off, length: 0} | descs], body, off}
+
+        {buffer, size}, {descs, body, off} ->
+          {prefix, data, length} =
+            case compress.(buffer, size) do
+              {data, length} when length < size -> {size, data, length}
+              _not_smaller -> {-1, buffer, size}
+            end
+
+          length = length + 8
+          desc = %{offset: off, length: length}
+          body = [<<prefix::64-signed-little>>, data | body] |> push_padding(length)
+          {[desc | descs], body, off + length + padding8(length)}
+      end)
+
+    {Enum.reverse(descs), Enum.reverse(body), total}
+  end
+
+  # The body is built in reverse, so a buffer's parts go in back to front.
+  defp push_padding([prefix, data | body], length) do
+    case padding8(length) do
+      0 -> [data, prefix | body]
+      pad -> [<<0::size(pad)-unit(8)>>, data, prefix | body]
+    end
+  end
+
+  defp padding8(length), do: rem(8 - rem(length, 8), 8)
+
+  # A function from a buffer and its size to `{compressed iodata, size}`,
+  # or to `:stored` when the buffer is known not to shrink.
+  defp compressor(codec, sized, _opts) when codec in [:lz4_frame, :LZ4_FRAME] do
+    largest = Enum.reduce(sized, 0, fn {_buffer, size}, max -> max(size, max) end)
+    table = lz4_table(largest)
+
+    fn buffer, size ->
+      # A frame costs 15 bytes on top of its blocks.
+      if size > 15 do
+        lz4_frame_blocks(IO.iodata_to_binary(buffer), lz4_block_size(size), table)
+      else
+        :stored
+      end
+    end
+  end
+
+  defp compressor(codec, _sized, opts) when codec in [:zstd, :ZSTD] do
+    if not zstd_available?() do
+      raise ArgumentError,
+            "ZSTD body compression needs the :zstd module of OTP 28 or later " <>
+              "(this is OTP #{System.otp_release()}); use :lz4_frame instead"
+    end
+
+    options =
+      case Keyword.get(opts, :level) do
+        nil ->
+          %{}
+
+        level when is_integer(level) ->
+          %{compressionLevel: level}
+
+        other ->
+          raise ArgumentError, "the ZSTD :level must be an integer, got #{inspect(other)}"
+      end
+
+    fn buffer, _size ->
+      data = :zstd.compress(buffer, options)
+      {data, IO.iodata_length(data)}
+    end
+  end
+
+  defp compressor(codec, _sized, _opts) do
+    raise ArgumentError,
+          "unknown body compression codec #{inspect(codec)} (expected :lz4_frame or :zstd)"
+  end
+
+  ## ---------------------------------------------------------------------
+  ## Encode: LZ4 frame
+  ## ---------------------------------------------------------------------
+
+  @doc """
+  Compresses `data` into one LZ4 frame: independent blocks, no content
+  size, no checksums besides the header's. Returns the frame as iodata
+  and its size.
+
+  `block_size` is the frame's block maximum, one of 65536, 262144,
+  1048576 and 4194304; by default the smallest one that holds `data` in
+  a single block, which keeps a reader's block buffer small while giving
+  matches the most room. A block that does not shrink is written as a
+  stored block referencing `data`.
+  """
+  @spec lz4_frame(binary(), pos_integer() | nil) :: {iodata(), pos_integer()}
+  def lz4_frame(data, block_size \\ nil) when is_binary(data) do
+    block_size = block_size || lz4_block_size(byte_size(data))
+
+    if block_size not in @lz4_block_sizes do
+      raise ArgumentError,
+            "LZ4 block size must be one of #{inspect(@lz4_block_sizes)}, got #{inspect(block_size)}"
+    end
+
+    lz4_frame_blocks(data, block_size, lz4_table(byte_size(data)))
+  end
+
+  defp lz4_block_size(size),
+    do: Enum.find(@lz4_block_sizes, 4_194_304, &(size <= &1))
+
+  # The match table and the shift that turns a 32-bit hash into a slot.
+  # Tables for small inputs are smaller, down to 2^8 slots; inputs without
+  # room for a match need none.
+  defp lz4_table(size) when size <= @lz4_mf_limit, do: nil
+
+  defp lz4_table(size) do
+    bits = lz4_table_bits(size, 8)
+    {:atomics.new(1 <<< bits, signed: false), 32 - bits}
+  end
+
+  defp lz4_table_bits(size, bits) when bits < @lz4_max_table_bits and 1 <<< bits < size,
+    do: lz4_table_bits(size, bits + 1)
+
+  defp lz4_table_bits(_size, bits), do: bits
+
+  defp lz4_frame_blocks(data, block_size, table) do
+    flg = 0x60
+    bd = (Enum.find_index(@lz4_block_sizes, &(&1 == block_size)) + 4) <<< 4
+    header = <<@lz4_magic::32-little, flg, bd, xxh32(<<flg, bd>>) >>> 8 &&& 0xFF>>
+    lz4_frame_blocks(data, 0, block_size, table, [header], 7)
+  end
+
+  defp lz4_frame_blocks(data, pos, _block_size, _table, acc, size) when pos >= byte_size(data),
+    do: {Enum.reverse([<<0::32>> | acc]), size + 4}
+
+  defp lz4_frame_blocks(data, pos, block_size, table, acc, size) do
+    len = min(block_size, byte_size(data) - pos)
+
+    case lz4_compress_block(data, pos, len, table) do
+      :stored ->
+        acc = [binary_part(data, pos, len), <<len ||| 0x80000000::32-little>> | acc]
+        lz4_frame_blocks(data, pos + len, block_size, table, acc, size + 4 + len)
+
+      block ->
+        len_out = byte_size(block)
+        acc = [block, <<len_out::32-little>> | acc]
+        lz4_frame_blocks(data, pos + len, block_size, table, acc, size + 4 + len_out)
+    end
+  end
+
+  ## ---------------------------------------------------------------------
+  ## Encode: LZ4 block
+  ## ---------------------------------------------------------------------
+
+  # Compresses the `len` bytes of `data` at `start` into one block, or
+  # returns :stored when that would not be smaller than the bytes
+  # themselves.
+  defp lz4_compress_block(_data, _start, len, _table) when len <= @lz4_mf_limit, do: :stored
+
+  defp lz4_compress_block(data, start, len, table),
+    do: lz4_scan(data, start, start, 0, start, start + len, table, <<>>)
+
+  # `pos` is the position being tried, `anchor` the start of the pending
+  # literals, `floor` and `stop` the bounds of the block. Positions in the
+  # table are stored plus one (an empty slot is 0) and are absolute within
+  # `data`, so entries left by earlier blocks or buffers fail one of the
+  # range checks or the comparison of the four bytes.
+  #
+  # After every 64 misses in a row the step grows by one, which is what
+  # makes incompressible data cheap.
+  defp lz4_scan(data, pos, anchor, _misses, floor, stop, _table, acc)
+       when pos > stop - @lz4_mf_limit,
+       do: lz4_last_literals(data, anchor, floor, stop, acc)
+
+  defp lz4_scan(data, pos, anchor, misses, floor, stop, {slots, shift} = table, acc) do
+    <<_::binary-size(^pos), word::32, fifth, _::binary>> = data
+    found = :atomics.exchange(slots, lz4_slot(word, fifth, shift), pos + 1) - 1
+
+    if found >= floor and found < pos and pos - found <= @lz4_max_offset and
+         lz4_word(data, found) == word do
+      # The match may run up to the last five bytes of the block, and
+      # backwards into the pending literals (positions skipped by a step
+      # larger than one, or whose table slot was overwritten).
+      room = stop - @lz4_last_literals - pos - 4
+
+      forward =
+        :binary.longest_common_prefix([
+          binary_part(data, found + 4, room),
+          binary_part(data, pos + 4, room)
+        ])
+
+      back = lz4_back(data, pos, found, anchor, floor, 0)
+      next = pos + 4 + forward
+
+      acc =
+        lz4_put_sequence(acc, data, anchor, pos - back - anchor, pos - found, forward + back)
+
+      # Like the reference compressor, also remember a position inside
+      # the match: it gives the following data something closer to find.
+      inner = next - 2
+      <<_::binary-size(^inner), word::32, fifth, _::binary>> = data
+      :atomics.put(slots, lz4_slot(word, fifth, shift), next - 1)
+
+      lz4_scan(data, next, next, 0, floor, stop, table, acc)
+    else
+      lz4_scan(data, pos + 1 + (misses >>> 6), anchor, misses + 1, floor, stop, table, acc)
+    end
+  end
+
+  defp lz4_slot(word, fifth, shift),
+    do: ((bxor(word, fifth * @lz4_hash_fifth) * @lz4_hash_factor &&& @mask32) >>> shift) + 1
+
+  defp lz4_word(data, pos) do
+    <<_::binary-size(^pos), word::32, _::binary>> = data
+    word
+  end
+
+  defp lz4_back(data, pos, found, anchor, floor, count)
+       when pos - count > anchor and found - count > floor do
+    if :binary.at(data, pos - count - 1) == :binary.at(data, found - count - 1),
+      do: lz4_back(data, pos, found, anchor, floor, count + 1),
+      else: count
+  end
+
+  defp lz4_back(_data, _pos, _found, _anchor, _floor, count), do: count
+
+  # Appends a sequence: token, literals, offset; `extra` is the match
+  # length beyond the minimum of four. Lengths of 15 and more continue in
+  # extension bytes.
+  defp lz4_put_sequence(acc, data, anchor, literals, offset, extra)
+       when literals < 15 and extra < 15 do
+    <<acc::binary, literals::4, extra::4, binary_part(data, anchor, literals)::binary,
+      offset::16-little>>
+  end
+
+  defp lz4_put_sequence(acc, data, anchor, literals, offset, extra) do
+    <<acc::binary, min(literals, 15)::4, min(extra, 15)::4, lz4_length_bytes(literals)::binary,
+      binary_part(data, anchor, literals)::binary, offset::16-little,
+      lz4_length_bytes(extra)::binary>>
+  end
+
+  # The block ends with a sequence of literals only. This is also where a
+  # block that did not shrink is given up, before its literals are copied.
+  defp lz4_last_literals(data, anchor, floor, stop, acc) do
+    literals = stop - anchor
+    size = byte_size(acc) + 1 + lz4_length_size(literals) + literals
+
+    if size < stop - floor do
+      <<acc::binary, min(literals, 15)::4, 0::4, lz4_length_bytes(literals)::binary,
+        binary_part(data, anchor, literals)::binary>>
+    else
+      :stored
+    end
+  end
+
+  defp lz4_length_size(length) when length < 15, do: 0
+  defp lz4_length_size(length), do: div(length - 15, 255) + 1
+
+  defp lz4_length_bytes(length) when length < 15, do: <<>>
+  defp lz4_length_bytes(length) when length < 270, do: <<length - 15>>
+
+  defp lz4_length_bytes(length) do
+    rest = length - 15
+    <<:binary.copy(<<255>>, div(rest, 255))::binary, rem(rest, 255)>>
   end
 
   ## ---------------------------------------------------------------------

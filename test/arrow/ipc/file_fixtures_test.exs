@@ -22,9 +22,17 @@ defmodule Arrow.Ipc.FileFixturesTest do
 
   @fixtures_root Path.expand("../../../priv/arrow-testing", __DIR__)
 
+  # Every gold directory but the big-endian one, which is rejected by
+  # design. 0.14.1 is in the legacy (pre-0.15) framing.
   fixture_dirs =
-    Path.wildcard(Path.join(@fixtures_root, "data/arrow-ipc-file/integration/*-littleendian")) ++
-      Path.wildcard(Path.join(@fixtures_root, "data/arrow-ipc-stream/integration/*-littleendian"))
+    @fixtures_root
+    |> Path.join("data/arrow-ipc-stream/integration/*")
+    |> Path.wildcard()
+    |> Enum.filter(&File.dir?/1)
+    |> Enum.reject(&String.ends_with?(&1, "-bigendian"))
+    |> Enum.concat(
+      Path.wildcard(Path.join(@fixtures_root, "data/arrow-ipc-file/integration/*-littleendian"))
+    )
 
   # Same upstream divergence skip as the stream harness — see
   # stream_fixtures_test.exs for the reasoning per file.

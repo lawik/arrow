@@ -74,6 +74,13 @@ same-named gold cases):
 
 Gold directories not passed at all:
 
-- `0.14.1` — legacy pre-0.15 framing (no continuation marker;
-  rejected on decode)
 - `1.0.0-bigendian` — big-endian buffers unsupported
+
+`0.14.1` is not in the command above either, but no longer for a reason
+on our side. Its files are in the legacy pre-0.15 framing (no
+continuation marker), which is read in streams and, since 0.2.0, in
+files: `mix test --include fixtures` decodes every `.stream` and
+`.arrow_file` in that directory and compares it with its JSON, and the
+validate, file-to-stream and stream-to-file scripts accept them. It has
+not been run through archery yet; add `--gold-dirs=$GOLD/0.14.1` to try
+it (the case counts above do not include it).

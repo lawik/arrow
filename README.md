@@ -73,6 +73,7 @@ Array.at(column, 1)                      # one slot, without converting the rest
 Array.slice(column, 1, 2)                # a zero-copy range, as an array
 Array.reduce(column, 0, &(&1 + &2))      # fold without building the list
 Array.stream(column)                     # lazily, 1024 slots at a time
+Array.concat([column, other])            # several arrays of one type as one
 ```
 
 Floats that the BEAM cannot represent read (and write) as `:nan`,
@@ -120,30 +121,65 @@ it and raise `ArgumentError` for data that is not.
 
 Nothing has to be in memory at once.
 
-**Writing a stream** as batches come into being — every frame is iodata
+**Lazy streams.** `stream!/2` decodes any enumerable of
+binaries lazily, and `encode_stream/3` encodes any enumerable of record
+batches lazily; each holds one message at a time:
+
+```elixir
+alias Arrow.Ipc.Stream, as: ArrowStream
+
+"log.arrows"
+|> File.stream!(65_536)
+|> ArrowStream.stream!(max_message_size: 1_000_000)
+|> Enum.each(fn
+  {:schema, schema} -> ...
+  {:dictionary, id, values} -> ...
+  {:record_batch, batch, dictionaries} -> ...   # the registry in effect for this batch
+  :end_of_stream -> ...
+end)
+
+schema
+|> ArrowStream.encode_stream(batches)            # batches: a list, a Stream, ...
+|> Enum.into(File.stream!("out.arrows"))         # or Enum.each(&:gen_tcp.send(socket, &1))
+```
+
+The source can equally be a `Stream.resource/3` reading a socket or a
+UART. Like `File.stream!/2`, the enumerable of `stream!/2` raises
+(`Arrow.DecodeError`) on a bad or truncated stream, after the events
+that came before the damage.
+
+**Writing a stream** as batches come into being — every piece is iodata
 that references your buffers; nothing is copied or flattened:
 
 ```elixir
-alias Arrow.Ipc.Stream
-
-{schema_frame, _size} = Stream.schema_message_frame(schema)
-:ok = :gen_tcp.send(socket, schema_frame)
+{head, writer} = ArrowStream.writer(schema, dictionaries)
+:ok = :gen_tcp.send(socket, head)
 
 # for every batch:
-{frame, _metadata_size, _body_size} = Stream.record_batch_message_frame(batch)
-:ok = :gen_tcp.send(socket, frame)
+{bytes, writer} = ArrowStream.write_batch(writer, batch)
+:ok = :gen_tcp.send(socket, bytes)
+
+# a dictionary may be replaced, or extended with a delta, between batches:
+{bytes, writer} = ArrowStream.write_dictionary(writer, 0, new_values, delta: true)
 
 # at the end:
-:ok = :gen_tcp.send(socket, Stream.eos())
+:ok = :gen_tcp.send(socket, ArrowStream.finish(writer))
 ```
 
-**Reading a stream** as bytes arrive, in chunks of any size:
+The writer checks that every batch has the stream's schema and that its
+dictionaries have been written; it holds no data. The frame builders
+underneath it (`schema_message_frame/1`, `record_batch_message_frame/1`,
+`dictionary_batch_message_frame/4`, `eos/0`) build single messages
+without those checks.
+
+**Reading a stream** as bytes arrive, in chunks of any size, without
+raising:
 
 ```elixir
-decoder = Stream.decoder(max_message_size: 1_000_000, max_rows: 100_000)
+decoder = ArrowStream.decoder(max_message_size: 1_000_000, max_rows: 100_000)
 
 # for every chunk:
-{:ok, events, decoder} = Stream.feed(decoder, chunk)
+{:ok, events, decoder} = ArrowStream.feed(decoder, chunk)
 
 for event <- events do
   case event do
@@ -155,10 +191,12 @@ for event <- events do
 end
 
 # when the source is exhausted:
-:ok = Stream.finish(decoder)
+:ok = ArrowStream.finish(decoder)
 ```
 
-The decoder buffers the message in progress and nothing else.
+The decoder buffers the message in progress and nothing else, and small
+chunks cost nothing extra: a megabyte arriving 64 bytes at a time is
+copied once and its metadata parsed once.
 
 **Appending to a file**, keeping no batch around:
 
@@ -187,6 +225,10 @@ the incremental stream decoder reads up to the last complete batch.
 ArrowFile.batch_count(reader)
 {:ok, dictionaries} = ArrowFile.read_dictionaries(reader)
 {:ok, batch} = ArrowFile.read_batch(reader, 3)
+
+# or all of them, lazily, one read per batch:
+reader |> ArrowFile.stream!() |> Enum.each(fn batch -> ... end)
+
 :ok = ArrowFile.close(reader)
 ```
 
@@ -259,15 +301,24 @@ are.
   decompressed on reading. LZ4 is implemented in Elixir; ZSTD uses OTP
   28's `:zstd` and is an `:unsupported` error on OTP 27. Nothing is
   compressed on writing.
-- **Dictionaries**: a stream may replace a dictionary between batches.
-  The incremental decoder hands every batch the registry in effect for
-  it. `Arrow.Ipc.Stream.decode/2` returns one registry for the whole
-  stream and reports a replacement after a batch as `:unsupported`.
-  Delta dictionaries are not supported. The file format has no
-  replacement.
+- **Dictionaries**: a stream may replace a dictionary between batches,
+  and streams and files may extend one with a *delta*. Both are read,
+  and both can be written (`delta: true`). The incremental decoder hands
+  every batch the registry in effect for it; a delta makes a new
+  dictionary array (`Arrow.Array.concat/1`) and leaves the registries
+  handed out earlier as they were.
+  `Arrow.Ipc.Stream.decode/2` returns one registry for the whole stream:
+  where a dictionary was replaced after batches used it, the entry is
+  the old values followed by the new, and the batches after the
+  replacement come back with their indices moved up to match, so that
+  every batch reads correctly against the one registry. (A replacement
+  that merely extends the old dictionary is used as it is.) It is an
+  `:unsupported` error only when a moved index no longer fits its index
+  type, or when the replaced dictionary is referred to from inside
+  another dictionary. The file format has no replacement.
 - **Legacy framing** (messages without the `0xFFFFFFFF` continuation
-  marker, written before Arrow 0.15): accepted when reading streams,
-  rejected when reading files, never written.
+  marker, written before Arrow 0.15): accepted when reading streams and
+  files, never written.
 
 ## Other things in the box
 
@@ -304,8 +355,9 @@ bits), `interval` (year-month / day-time / month-day-nano),
 and columns.
 
 IPC: stream framing, file format (magic + Footer + Block descriptors),
-Schema, RecordBatch and DictionaryBatch messages, end-of-stream markers,
-LZ4 and ZSTD body decompression.
+Schema, RecordBatch and DictionaryBatch messages (replacement and delta),
+end-of-stream markers, legacy framing on reading, LZ4 and ZSTD body
+decompression.
 
 ## Limitations
 
@@ -315,10 +367,12 @@ LZ4 and ZSTD body decompression.
   rejected on decode and absent from the data model.
 - Compression is read-only; ZSTD needs OTP 28; LZ4 frames that use an
   external dictionary or the legacy frame format are rejected.
-- Delta `DictionaryBatch` messages are rejected, and
-  `Arrow.Ipc.Stream.decode/2` rejects dictionary replacement after a
-  batch (the incremental decoder reads it).
-- Legacy (pre-0.15) framing is rejected in files.
+- Every delta `DictionaryBatch` copies its dictionary (the result is a
+  new, flat array), so a stream of many small deltas to a large
+  dictionary is slow to read.
+- `Arrow.Ipc.Stream.decode/2` rejects a dictionary replacement after a
+  batch in the two cases named under "Format notes"; the incremental
+  decoder reads them.
 - Tensor and SparseTensor messages are rejected.
 - `custom_metadata` on messages and file footers is neither read nor
   written (schema and field metadata is).
@@ -339,8 +393,8 @@ Compiled for production (`MIX_ENV=prod`, Elixir 1.20 / OTP 29):
 | | 0.1.0 | 0.2.0 |
 | --- | --- | --- |
 | modules (incl. 2 Mix tasks) | 136 | 17 |
-| BEAM files, stripped | 234 KB | 130 KB |
-| loaded code | 1,279 KB | 775 KB |
+| BEAM files, stripped | 234 KB | 136 KB |
+| loaded code | 1,279 KB | 805 KB |
 | runtime dependencies | Jason (27 modules, 382 KB loaded) | none |
 
 The FlatBuffers metadata codec is 28 KB of the stripped size, in one

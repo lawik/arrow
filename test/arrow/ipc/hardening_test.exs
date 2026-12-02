@@ -269,8 +269,9 @@ defmodule Arrow.Ipc.HardeningTest do
       file_bin = Arrow.Ipc.File.encode(schema, [batch])
 
       # The batch Block points just past magic + schema frame; zero out
-      # its continuation marker to simulate a corrupt offset (or legacy
-      # V4 framing, which has no marker).
+      # its continuation marker to simulate a corrupt offset. (What is
+      # there now reads as legacy framing with a metadata length of
+      # zero, which is not a message either.)
       {_frame, schema_meta_len} = Arrow.Ipc.Stream.schema_message_frame(schema)
       block_offset = 8 + schema_meta_len
 
@@ -282,7 +283,7 @@ defmodule Arrow.Ipc.HardeningTest do
       assert {:error, %Arrow.DecodeError{kind: :malformed, message: msg}} =
                Arrow.Ipc.File.decode(corrupt)
 
-      assert msg =~ "continuation"
+      assert msg =~ "does not point at a message"
     end
   end
 

@@ -141,4 +141,51 @@ defmodule Mix.Tasks.Arrow.IncrementalTest do
 
     assert File.read!(path) == original
   end
+
+  @golden_delta Path.expand("../../golden/dictionary_delta.stream", __DIR__)
+
+  defp rows(%{dictionaries: dictionaries, batches: batches}),
+    do: Enum.map(batches, &Array.to_list(hd(&1.columns), dictionaries))
+
+  @tag :tmp_dir
+  test "convert writes a dictionary that grows to a file as deltas, and back", %{tmp_dir: tmp} do
+    file_path = Path.join(tmp, "delta.arrow")
+    stream_path = Path.join(tmp, "delta.stream")
+    expected = [["a", "b", nil, "a"], ["c", "a", "d"], ["e", nil, "b"]]
+
+    output = run("arrow.convert", [@golden_delta, file_path])
+    assert output =~ "3 batch(es), 3 dictionary(ies)"
+
+    assert {:ok, from_file} = IpcFile.decode(File.read!(file_path), validate: :full)
+    assert rows(from_file) == expected
+    # Deltas, not three whole dictionaries: five values in all.
+    assert Array.length(from_file.dictionaries |> Map.values() |> hd()) == 5
+
+    run("arrow.convert", [file_path, stream_path])
+    assert {:ok, from_stream} = Stream.decode(File.read!(stream_path), validate: :full)
+    assert rows(from_stream) == expected
+
+    assert run("arrow.inspect", [@golden_delta]) =~ "batches: 3, 10 rows total"
+    assert run("arrow.inspect", [file_path]) =~ "5 values"
+  end
+
+  @tag :tmp_dir
+  test "convert skips a dictionary that is sent again unchanged, for a file", %{tmp_dir: tmp} do
+    in_path = Path.join(tmp, "again.stream")
+    out_path = Path.join(tmp, "again.arrow")
+    frame = fn result -> elem(result, 0) end
+
+    File.write!(in_path, [
+      frame.(Stream.schema_message_frame(schema())),
+      frame.(Stream.dictionary_batch_message_frame(0, utf8(["a", "b"]))),
+      frame.(Stream.record_batch_message_frame(batch([0, 1]))),
+      frame.(Stream.dictionary_batch_message_frame(0, utf8(["a", "b"]))),
+      frame.(Stream.record_batch_message_frame(batch([1]))),
+      Stream.eos()
+    ])
+
+    run("arrow.convert", [in_path, out_path])
+    assert {:ok, payload} = IpcFile.decode(File.read!(out_path))
+    assert rows(payload) == [["a", "b"], ["b"]]
+  end
 end

@@ -66,7 +66,8 @@ defmodule Arrow.Ipc.File do
 
   Opening reads the two magics and the footer. `read_batch/2` reads one
   message — its metadata and body in a single read of exactly the size
-  the footer records — and nothing else.
+  the footer records — and nothing else. `stream!/1` is a lazy enumerable
+  of all the batches that reads each one as it is asked for.
 
   Over a binary source nothing is copied: the batch's buffers are
   sub-binaries of the source, and keep the whole file binary alive for as
@@ -88,8 +89,10 @@ defmodule Arrow.Ipc.File do
   Each call returns iodata to append to the output, in order, and the new
   writer; the writer itself holds no data, only the schema and one
   footer entry (three integers) per message written. Dictionaries can be
-  given up front or written with `write_dictionary/3`, as long as every
-  dictionary of the schema is written before the first batch.
+  given up front or written with `write_dictionary/4`, as long as every
+  dictionary of the schema is written before the first batch. A
+  dictionary can be extended later, between batches, with a delta
+  (`delta: true`). `Arrow.Ipc.Stream.writer/2` has the same functions.
 
   A file whose writer never reached `finish/1` (power was lost, say) has
   no footer and cannot be opened as a file. Its contents are not lost:
@@ -102,14 +105,21 @@ defmodule Arrow.Ipc.File do
   - Dictionaries are written as DictionaryBatch messages before the
     record batches, with Block descriptors recorded in the Footer's
     `dictionaries` list; they are read back through those Blocks. The
-    file format has no dictionary replacement: a second, different
-    dictionary for an id is rejected on both sides. Delta dictionaries
-    are rejected as unsupported.
+    file format has no dictionary replacement: a second dictionary for an
+    id is rejected on both sides.
+  - It does have *delta* dictionaries, which add values to the end of a
+    dictionary and may sit anywhere among the record batches. The readers
+    apply every delta of the file before any batch is read, so there is
+    one registry for the whole file: each dictionary with all its deltas
+    (`Arrow.Array.concat/1`). A delta for an id without a dictionary is
+    `:malformed`, as are dictionary Blocks that overlap one another (a
+    Block that is listed twice is read once).
   - The Schema appears once in the inline stream prefix and again in
     the Footer. Reading uses *only* the Footer's copy — the inline
     stream prefix is never parsed — and does not cross-check the two.
-  - Messages in the legacy (pre-0.15) framing without a continuation
-    marker are rejected, unlike in `Arrow.Ipc.Stream`.
+  - Messages in the legacy (pre-0.15) framing, without a continuation
+    marker, are read like the current ones, as in `Arrow.Ipc.Stream`.
+    The writers only write the current framing.
   - Compressed bodies (`LZ4_FRAME`, `ZSTD`) are decompressed on reading,
     as in `Arrow.Ipc.Stream`; nothing is compressed on writing.
 
@@ -345,6 +355,53 @@ defmodule Arrow.Ipc.File do
     guard(fn -> {:ok, read_all_dictionaries(reader)} end)
   end
 
+  @doc """
+  A lazy enumerable of the record batches of the file, in order. Each
+  batch is read (one message, in one read) when it is asked for, so a
+  file of any size is walked holding one batch at a time:
+
+      {:ok, reader} = Arrow.Ipc.File.open("log.arrow")
+      {:ok, dictionaries} = Arrow.Ipc.File.read_dictionaries(reader)
+
+      reader
+      |> Arrow.Ipc.File.stream!()
+      |> Enum.each(fn batch -> ... end)
+
+      :ok = Arrow.Ipc.File.close(reader)
+
+  The reader must stay open while the result is enumerated. Dictionary
+  columns hold indices; resolve them with the registry from
+  `read_dictionaries/1`, which is the same for every batch of a file.
+
+  Like `File.stream!/2`, the enumerable **raises** where `read_batch/2`
+  returns an error: the `Arrow.DecodeError`, or a `RuntimeError` when the
+  source cannot be read. The batches before the failing one are yielded
+  first.
+  """
+  @spec stream!(reader()) :: Enumerable.t(Arrow.record_batch())
+  def stream!(%{batches: blocks} = reader) do
+    Elixir.Stream.transform(
+      blocks,
+      fn -> raising(fn -> validation_dictionaries(reader) end) end,
+      fn block, dictionaries ->
+        {[raising(fn -> read_batch!(reader, block, dictionaries) end)], dictionaries}
+      end,
+      fn _dictionaries -> :ok end
+    )
+  end
+
+  # The :full level checks dictionary indices: the registry is read once
+  # for the whole enumeration rather than for every batch.
+  defp validation_dictionaries(%{opts: opts} = reader) do
+    if opts[:validate] == :full, do: read_all_dictionaries(reader), else: %{}
+  end
+
+  defp raising(fun) do
+    fun.()
+  catch
+    {:io, reason} -> raise "cannot read the Arrow IPC file: #{inspect(reason)}"
+  end
+
   ## ---------------------------------------------------------------------
   ## Writing incrementally
   ## ---------------------------------------------------------------------
@@ -385,20 +442,38 @@ defmodule Arrow.Ipc.File do
   Appends dictionary `id` to the file. Returns the bytes to write and the
   new writer.
 
+  With `delta: true`, `values` holds only new entries for a dictionary
+  that has been written already; readers append them to it. A delta may
+  be written at any point, also between batches: a reader of the file
+  puts the dictionary together before it reads any batch, and since a
+  delta only adds entries, the indices of every batch stay valid.
+
   Raises `ArgumentError` when the values do not pass `Arrow.validate/2`
-  against the field that uses the dictionary, when no field does, or when
-  the dictionary has been written already (the file format has no
-  dictionary replacement).
+  against the field that uses the dictionary, when no field does, when
+  the dictionary has been written already and this is not a delta (the
+  file format has no dictionary replacement), or for a delta to a
+  dictionary that has not been written.
   """
-  @spec write_dictionary(writer(), non_neg_integer(), Arrow.Array.t()) :: {iodata(), writer()}
-  def write_dictionary(%{schema: schema, written: written} = writer, id, values) do
-    if is_map_key(written, id) do
-      raise ArgumentError,
-            "dictionary #{id} has already been written; the Arrow file format does not " <>
-              "allow replacing a dictionary"
+  @spec write_dictionary(writer(), non_neg_integer(), Arrow.Array.t(), delta: boolean()) ::
+          {iodata(), writer()}
+  def write_dictionary(%{schema: schema, written: written} = writer, id, values, opts \\ []) do
+    case {Stream.delta_option!(opts), is_map_key(written, id)} do
+      {false, true} ->
+        raise ArgumentError,
+              "dictionary #{id} has already been written; the Arrow file format does not " <>
+                "allow replacing a dictionary (it can be extended: pass delta: true)"
+
+      {true, false} ->
+        raise ArgumentError,
+              "cannot write a delta for dictionary #{id}: the dictionary has not been written"
+
+      _ ->
+        :ok
     end
 
-    {frame, meta_len, body_len} = Stream.dictionary_batch_message_frame(id, values, schema)
+    {frame, meta_len, body_len} =
+      Stream.dictionary_batch_message_frame(id, values, schema, opts)
+
     block = %{offset: writer.offset, metaDataLength: meta_len, bodyLength: body_len}
 
     {frame,
@@ -421,12 +496,7 @@ defmodule Arrow.Ipc.File do
   """
   @spec write_batch(writer(), Arrow.record_batch()) :: {iodata(), writer()}
   def write_batch(%{schema: schema, missing: missing} = writer, batch) do
-    if missing != [] do
-      raise ArgumentError,
-            "dictionary-encoded field references id #{hd(missing)}, but that dictionary " <>
-              "has not been written"
-    end
-
+    Stream.check_dictionaries_written!(missing)
     Stream.check_batch_schema!(batch, schema)
     {frame, meta_len, body_len} = Stream.record_batch_message_frame(batch)
     block = %{offset: writer.offset, metaDataLength: meta_len, bodyLength: body_len}
@@ -555,31 +625,39 @@ defmodule Arrow.Ipc.File do
       )
     end
 
-    case reader.opts[:max_message_size] do
-      max when is_integer(max) and meta_len + body_len > max ->
-        unsupported!(
-          "message of #{meta_len + body_len} bytes exceeds the reader's :max_message_size " <>
-            "of #{max} bytes"
-        )
+    check_message_size!(meta_len + body_len, reader.opts[:max_message_size])
 
-      _ ->
-        :ok
-    end
-
-    metadata_size = meta_len - 8
-
+    # The Block's metadata length covers the prefix: the continuation
+    # marker and the length, or in the legacy (pre-0.15) framing the
+    # length alone. Either way the metadata is what follows the prefix
+    # (its padding included), and the body what follows the metadata.
     case pread!(reader, offset, meta_len + body_len) do
-      <<@continuation::little-32, _len::little-signed-32, metadata::binary-size(^metadata_size),
-        body::binary>> ->
-        {Metadata.decode_message(metadata), body}
+      <<@continuation::little-32, len::little-signed-32, rest::binary>>
+      when len > 0 and len <= meta_len - 8 ->
+        split_block(rest, meta_len - 8)
+
+      <<len::little-signed-32, rest::binary>> when len > 0 and len <= meta_len - 4 ->
+        split_block(rest, meta_len - 4)
 
       _ ->
         malformed!(
-          "Block at offset #{offset} does not start with the 0xFFFFFFFF continuation " <>
-            "marker; unsupported: legacy (pre-0.15 / V4) file framing, or the Block " <>
-            "offset is corrupt"
+          "Block at offset #{offset} does not point at a message whose metadata fits " <>
+            "the #{meta_len} bytes the Block declares"
         )
     end
+  end
+
+  defp check_message_size!(size, max) when is_integer(max) and size > max do
+    unsupported!(
+      "message of #{size} bytes exceeds the reader's :max_message_size of #{max} bytes"
+    )
+  end
+
+  defp check_message_size!(_size, _max), do: :ok
+
+  defp split_block(bytes, metadata_size) do
+    <<metadata::binary-size(^metadata_size), body::binary>> = bytes
+    {Metadata.decode_message(metadata), body}
   end
 
   defp block_within?(offset, meta_len, body_len, data_end)
@@ -590,21 +668,70 @@ defmodule Arrow.Ipc.File do
 
   defp block_within?(_offset, _meta_len, _body_len, _data_end), do: false
 
+  # Every dictionary of the file: per id, the dictionary and the deltas
+  # after it in footer order, joined once.
+  defp read_all_dictionaries(%{dictionaries: blocks, opts: opts} = reader) do
+    blocks
+    |> distinct_blocks!()
+    |> Enum.reduce(%{}, &read_dictionary(reader, &1, &2))
+    |> Map.new(fn {id, pieces} ->
+      {id, Stream.concat_dictionary(id, Enum.reverse(pieces), opts)}
+    end)
+  end
+
+  # A Block that is listed more than once is read once. The others must
+  # not overlap: the dictionaries are then read from different bytes of
+  # the file, so that what the deltas add up to is bounded by its size,
+  # however many Blocks the footer lists.
+  defp distinct_blocks!(blocks) do
+    blocks = Enum.uniq(blocks)
+
+    blocks
+    |> Enum.filter(&match?(%{offset: offset} when is_integer(offset), &1))
+    |> Enum.sort_by(& &1.offset)
+    |> check_disjoint!(0)
+
+    blocks
+  end
+
+  defp check_disjoint!([], _previous_end), do: :ok
+
+  defp check_disjoint!([%{offset: offset} | _], previous_end) when offset < previous_end,
+    do: malformed!("the dictionary Blocks of the file overlap at offset #{offset}")
+
+  # A Block with lengths that are not numbers is refused when it is read.
+  defp check_disjoint!([%{offset: offset} = block | blocks], previous_end) do
+    case block do
+      %{metaDataLength: meta_len, bodyLength: body_len}
+      when is_integer(meta_len) and is_integer(body_len) and meta_len >= 0 and body_len >= 0 ->
+        check_disjoint!(blocks, offset + meta_len + body_len)
+
+      _ ->
+        check_disjoint!(blocks, previous_end)
+    end
+  end
+
   defp read_dictionary(reader, block, dictionaries) do
     {message, body} = read_block(reader, block)
 
-    {id, values} =
+    {id, values, delta?} =
       Stream.read_dictionary_batch(message, body, reader.schema, reader.opts)
 
     case dictionaries do
-      %{^id => previous} when previous != values ->
+      %{^id => pieces} when delta? ->
+        Map.put(dictionaries, id, [values | pieces])
+
+      %{^id => _pieces} ->
         malformed!(
           "the file has more than one dictionary for id #{id}; the Arrow file format " <>
             "does not allow replacing a dictionary"
         )
 
+      _ when delta? ->
+        malformed!("delta DictionaryBatch for id #{id}, which has no dictionary to extend")
+
       _ ->
-        Map.put(dictionaries, id, values)
+        Map.put(dictionaries, id, [values])
     end
   end
 
@@ -628,9 +755,6 @@ defmodule Arrow.Ipc.File do
       {:full, dictionaries} -> [dictionaries: dictionaries] ++ opts
     end
   end
-
-  defp read_all_dictionaries(%{dictionaries: blocks} = reader),
-    do: Enum.reduce(blocks, %{}, &read_dictionary(reader, &1, &2))
 
   @spec malformed!(String.t()) :: no_return()
   defp malformed!(message), do: raise(Arrow.DecodeError, kind: :malformed, message: message)

@@ -13,7 +13,7 @@ defmodule Arrow.Ipc.IncrementalTest do
   use ExUnit.Case, async: true
 
   alias Arrow.{Array, Buffer, Logical, Type}
-  alias Arrow.Ipc.{Flatbuf, Stream}
+  alias Arrow.Ipc.Stream
   alias Arrow.Ipc.File, as: IpcFile
 
   ## ---------------------------------------------------------------------
@@ -351,14 +351,14 @@ defmodule Arrow.Ipc.IncrementalTest do
       end
     end
 
-    test "decode/2 refuses rather than misread the earlier batches" do
-      assert {:error, %Arrow.DecodeError{kind: :unsupported, message: message}} =
+    test "decode/2 joins the dictionaries and renumbers the later batches" do
+      assert {:ok, %{dictionaries: dictionaries, batches: [first, second]}} =
                Stream.decode(replacement_stream())
 
-      assert message =~ "dictionary 0 is replaced after record batches"
-      assert message =~ "incremental decoder"
-
-      assert_raise Arrow.DecodeError, ~r/replaced/, fn -> Stream.decode!(replacement_stream()) end
+      assert Logical.to_list(dictionaries[0]) == ["a", "b", "X", "Y"]
+      assert Logical.to_list(hd(first.columns), dictionaries) == ["a", "b"]
+      assert Logical.to_list(hd(second.columns), dictionaries) == ["X", "Y"]
+      # More in test/arrow/ipc/streaming_test.exs.
     end
 
     test "decode/2 accepts a replacement before any batch" do
@@ -391,37 +391,6 @@ defmodule Arrow.Ipc.IncrementalTest do
 
       assert Logical.to_list(hd(first.columns), dictionaries) == ["b", "a"]
       assert Logical.to_list(hd(second.columns), dictionaries) == ["a", "a"]
-    end
-
-    test "a delta dictionary is unsupported in both decoders" do
-      data = %{
-        length: 0,
-        nodes: [%{length: 0, null_count: 0}],
-        buffers: List.duplicate(%{offset: 0, length: 0}, 3)
-      }
-
-      {:ok, metadata} =
-        Flatbuf.encode_message(%{
-          version: :V5,
-          header: {:DictionaryBatch, %{id: 0, data: data, isDelta: true}},
-          bodyLength: 0
-        })
-
-      pad = rem(8 - rem(byte_size(metadata), 8), 8)
-
-      delta =
-        <<0xFFFFFFFF::little-32, byte_size(metadata) + pad::little-32, metadata::binary,
-          0::size(pad)-unit(8)>>
-
-      binary = frame(Stream.schema_message_frame(dict_schema())) <> delta <> Stream.eos()
-
-      assert {:error, %Arrow.DecodeError{kind: :unsupported, message: message}} =
-               Stream.decode(binary)
-
-      assert message =~ "delta"
-
-      assert {:ok, [{:schema, _}], decoder} = Stream.feed(Stream.decoder(), binary)
-      assert {:error, %Arrow.DecodeError{kind: :unsupported}} = Stream.finish(decoder)
     end
   end
 

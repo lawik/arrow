@@ -25,6 +25,10 @@ generated with pyarrow 26.0.1 and lz4 4.4.5 (liblz4 1.9.4):
 
 Those three are asserted by test/arrow/ipc/compression_test.exs, which
 recomputes the expected values from the same formulas as below.
+
+The dictionary_delta.* and dictionary_replacement.stream files were
+generated with pyarrow 26.0.1 and are asserted by
+test/arrow/ipc/streaming_test.exs.
 """
 
 import base64
@@ -127,6 +131,49 @@ def dictionary():
     schema = pa.schema([pa.field("d", dict_array.type)])
     batch = pa.record_batch([dict_array], schema=schema)
     write("dictionary", schema, [batch])
+
+
+def dictionary_batch(indices, values):
+    array = pa.DictionaryArray.from_arrays(
+        pa.array(indices, type=pa.int8()), pa.array(values, type=pa.utf8())
+    )
+    return pa.record_batch([array], schema=pa.schema([pa.field("d", array.type)]))
+
+
+def dictionary_delta():
+    # Each batch's dictionary extends the previous one, and the writers
+    # are asked to send only the new entries (isDelta = true). In the
+    # file the deltas sit between the record batches.
+    batches = [
+        dictionary_batch([0, 1, None, 0], ["a", "b"]),
+        dictionary_batch([2, 0, 3], ["a", "b", "c", "d"]),
+        dictionary_batch([4, None, 1], ["a", "b", "c", "d", "e"]),
+    ]
+    options = pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True)
+    schema = batches[0].schema
+    with pa.output_stream(os.path.join(HERE, "dictionary_delta.stream")) as sink:
+        with pa.ipc.new_stream(sink, schema, options=options) as writer:
+            for batch in batches:
+                writer.write_batch(batch)
+    with pa.output_stream(os.path.join(HERE, "dictionary_delta.arrow")) as sink:
+        with pa.ipc.new_file(sink, schema, options=options) as writer:
+            for batch in batches:
+                writer.write_batch(batch)
+
+
+def dictionary_replacement():
+    # Without deltas, a stream writer sends a batch's dictionary whole
+    # whenever it differs from the previous one: a replacement. (The file
+    # format has none, so there is no .arrow file.)
+    batches = [
+        dictionary_batch([0, 1, None], ["a", "b"]),
+        dictionary_batch([1, 0], ["x", "y"]),
+        dictionary_batch([0, 2, None, 1], ["x", "y", "z"]),
+    ]
+    with pa.output_stream(os.path.join(HERE, "dictionary_replacement.stream")) as sink:
+        with pa.ipc.new_stream(sink, batches[0].schema) as writer:
+            for batch in batches:
+                writer.write_batch(batch)
 
 
 def empty():
@@ -284,6 +331,8 @@ GENERATORS = [
     primitives,
     nested,
     dictionary,
+    dictionary_delta,
+    dictionary_replacement,
     empty,
     compressed,
     compressed_mixed,

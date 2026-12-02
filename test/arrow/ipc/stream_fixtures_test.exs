@@ -29,8 +29,14 @@ defmodule Arrow.Ipc.StreamFixturesTest do
 
   @fixtures_root Path.expand("../../../priv/arrow-testing", __DIR__)
 
+  # Every gold directory but the big-endian one, which is rejected by
+  # design. 0.14.1 is in the legacy (pre-0.15) framing.
   fixture_dirs =
-    Path.wildcard(Path.join(@fixtures_root, "data/arrow-ipc-stream/integration/*-littleendian"))
+    @fixtures_root
+    |> Path.join("data/arrow-ipc-stream/integration/*")
+    |> Path.wildcard()
+    |> Enum.filter(&File.dir?/1)
+    |> Enum.reject(&String.ends_with?(&1, "-bigendian"))
 
   # Fixtures with intentional upstream divergence between `.stream` and
   # `.json.gz` that we *don't* normalize away. Not bugs on our side; the

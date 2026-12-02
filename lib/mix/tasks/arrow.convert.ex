@@ -23,7 +23,9 @@ defmodule Mix.Tasks.Arrow.Convert do
   written one message at a time.
 
   The file format cannot hold a stream that replaces a dictionary
-  mid-way; converting such a stream to a file fails.
+  mid-way; converting such a stream to a file fails. A dictionary that
+  only grows (delta dictionaries, or a replacement that starts with the
+  values it replaces) is written to a file as deltas.
   """
 
   use Mix.Task
@@ -54,12 +56,16 @@ defmodule Mix.Tasks.Arrow.Convert do
     counts =
       try do
         File.open!(tmp_path, [:write, :binary, :raw], fn out ->
-          convert(in_format, in_path, sink(out_format, out))
+          convert(in_format, in_path, out_format, out)
         end)
       rescue
         e in ArgumentError ->
           File.rm(tmp_path)
           Mix.raise("failed to convert #{in_path}: #{Exception.message(e)}")
+
+        e in [Arrow.DecodeError, RuntimeError] ->
+          File.rm(tmp_path)
+          Mix.raise("failed to decode #{in_path}: #{Exception.message(e)}")
 
         e in Mix.Error ->
           File.rm(tmp_path)
@@ -94,97 +100,118 @@ defmodule Mix.Tasks.Arrow.Convert do
   defp opposite(:file), do: :stream
   defp opposite(:stream), do: :file
 
-  # The conversion holds one message at a time: the input is read through
-  # a random-access reader (file) or the incremental decoder (stream), and
-  # every schema, dictionary and batch goes straight to the sink, which
-  # writes its frame to the output device.
+  # The conversion holds one message at a time. The input is a lazy
+  # enumerable of the stream decoder's events — the lazy stream decoder
+  # itself, or the same events made up from a random-access reader — and
+  # each goes straight to a writer of the output format (the two have the
+  # same functions), whose bytes go to the output device.
 
-  defp convert(:file, path, sink) do
+  defp convert(:file, path, out_format, out) do
     reader = ok!(IpcFile.open(path), path)
 
     try do
-      sink = emit(sink, {:schema, reader.schema})
-
-      sink =
+      dictionaries =
         reader
         |> IpcFile.read_dictionaries()
         |> ok!(path)
         |> Enum.sort_by(&elem(&1, 0))
-        |> Enum.reduce(sink, fn {id, values}, sink -> emit(sink, {:dictionary, id, values}) end)
+        |> Enum.map(fn {id, values} -> {:dictionary, id, values} end)
 
-      sink =
-        Enum.reduce(0..(IpcFile.batch_count(reader) - 1)//1, sink, fn index, sink ->
-          emit(sink, {:record_batch, ok!(IpcFile.read_batch(reader, index), path), nil})
-        end)
+      batches = Stream.map(IpcFile.stream!(reader), &{:record_batch, &1, nil})
 
-      close(sink)
+      write_events(
+        Stream.concat([[{:schema, reader.schema}], dictionaries, batches]),
+        out_format,
+        out
+      )
     after
       IpcFile.close(reader)
     end
   end
 
-  defp convert(:stream, path, sink) do
-    {decoder, sink} =
-      path
-      |> File.stream!(65_536)
-      |> Enum.reduce({IpcStream.decoder(max_message_size: :infinity), sink}, fn chunk,
-                                                                                {decoder, sink} ->
-        {events, decoder} = ok!(IpcStream.feed(decoder, chunk), path)
-        {decoder, Enum.reduce(events, sink, &emit(&2, &1))}
+  defp convert(:stream, path, out_format, out) do
+    path
+    |> File.stream!(65_536)
+    |> IpcStream.stream!(max_message_size: :infinity)
+    |> write_events(out_format, out)
+  end
+
+  defp write_events(events, out_format, out) do
+    mod = if out_format == :file, do: IpcFile, else: IpcStream
+
+    # `dictionaries` is the registry the decoder holds anyway; the bytes
+    # are the same.
+    {writer, _dictionaries, counts} =
+      Enum.reduce(events, {nil, %{}, %{batches: 0, dictionaries: 0}}, fn
+        {:schema, schema}, {nil, dictionaries, counts} ->
+          {head, writer} = mod.writer(schema)
+          write(out, head)
+          {writer, dictionaries, counts}
+
+        {:dictionary, id, values}, {writer, dictionaries, counts} ->
+          {bytes, writer} = write_dictionary(mod, writer, id, values, dictionaries)
+          write(out, bytes)
+
+          {writer, Map.put(dictionaries, id, values),
+           %{counts | dictionaries: counts.dictionaries + 1}}
+
+        {:record_batch, batch, _dictionaries}, {writer, dictionaries, counts} ->
+          {bytes, writer} = mod.write_batch(writer, batch)
+          write(out, bytes)
+          {writer, dictionaries, %{counts | batches: counts.batches + 1}}
+
+        :end_of_stream, acc ->
+          acc
       end)
 
-    ok!(IpcStream.finish(decoder), path)
-    close(sink)
+    write(out, mod.finish(writer))
+    counts
   end
 
-  defp sink(format, out),
-    do: %{format: format, out: out, writer: nil, batches: 0, dictionaries: 0}
+  # A stream says "this is dictionary `id` now" as often as it likes. A
+  # file can only add to a dictionary: when the new one starts with the
+  # values of the one before, what was added goes in as a delta (compacted,
+  # as a slice would carry all the values along). Anything else is a
+  # replacement, which the file writer refuses.
+  defp write_dictionary(IpcFile, writer, id, values, %{} = dictionaries)
+       when is_map_key(dictionaries, id) do
+    previous = Map.fetch!(dictionaries, id)
+    old = Arrow.Array.length(previous)
+    added = Arrow.Array.length(values) - old
 
-  defp emit(%{format: :stream} = sink, {:schema, schema}) do
-    {frame, _size} = IpcStream.schema_message_frame(schema)
-    write(%{sink | writer: schema}, frame)
+    grown? =
+      added >= 0 and
+        Arrow.Logical.arrays_equal?(
+          Arrow.Array.slice(values, 0, old),
+          previous,
+          dictionaries,
+          dictionaries
+        )
+
+    cond do
+      not grown? ->
+        IpcFile.write_dictionary(writer, id, values)
+
+      added == 0 ->
+        {[], writer}
+
+      true ->
+        delta = values |> Arrow.Array.slice(old, added) |> Arrow.Array.copy()
+        IpcFile.write_dictionary(writer, id, delta, delta: true)
+    end
   end
 
-  defp emit(%{format: :file} = sink, {:schema, schema}) do
-    {head, writer} = IpcFile.writer(schema)
-    write(%{sink | writer: writer}, head)
-  end
+  defp write_dictionary(mod, writer, id, values, _dictionaries),
+    do: mod.write_dictionary(writer, id, values)
 
-  defp emit(%{format: :stream, writer: schema} = sink, {:dictionary, id, values}) do
-    {frame, _, _} = IpcStream.dictionary_batch_message_frame(id, values, schema)
-    write(%{sink | dictionaries: sink.dictionaries + 1}, frame)
-  end
-
-  defp emit(%{format: :file, writer: writer} = sink, {:dictionary, id, values}) do
-    {frame, writer} = IpcFile.write_dictionary(writer, id, values)
-    write(%{sink | writer: writer, dictionaries: sink.dictionaries + 1}, frame)
-  end
-
-  defp emit(%{format: :stream} = sink, {:record_batch, batch, _dictionaries}) do
-    {frame, _, _} = IpcStream.record_batch_message_frame(batch)
-    write(%{sink | batches: sink.batches + 1}, frame)
-  end
-
-  defp emit(%{format: :file, writer: writer} = sink, {:record_batch, batch, _dictionaries}) do
-    {frame, writer} = IpcFile.write_batch(writer, batch)
-    write(%{sink | writer: writer, batches: sink.batches + 1}, frame)
-  end
-
-  defp emit(sink, :end_of_stream), do: sink
-
-  defp close(%{format: :stream} = sink), do: write(sink, IpcStream.eos())
-  defp close(%{format: :file, writer: writer} = sink), do: write(sink, IpcFile.finish(writer))
-
-  defp write(%{out: out} = sink, iodata) do
+  defp write(out, iodata) do
     case :file.write(out, iodata) do
-      :ok -> sink
+      :ok -> :ok
       {:error, reason} -> Mix.raise("cannot write the output: #{:file.format_error(reason)}")
     end
   end
 
-  defp ok!(:ok, _path), do: :ok
   defp ok!({:ok, value}, _path), do: value
-  defp ok!({:ok, events, decoder}, _path), do: {events, decoder}
 
   defp ok!({:error, %Arrow.DecodeError{} = e}, path),
     do: Mix.raise("failed to decode #{path}: #{Exception.message(e)}")

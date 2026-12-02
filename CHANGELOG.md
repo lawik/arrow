@@ -98,11 +98,18 @@ say which.
   buffers hold, offsets pointing outside the values — is now a
   `:malformed` error from the decoder.
 - A stream that replaces a dictionary after record batches have used it
-  is an `:unsupported` error from `Arrow.Ipc.Stream.decode/2`, which
-  returns a single registry and used to resolve the earlier batches
-  against the later dictionary, silently. The incremental decoder reads
-  such streams correctly. A file with two different dictionaries for one
-  id is `:malformed`.
+  used to come back from `Arrow.Ipc.Stream.decode/2` with only the later
+  dictionary in its registry, so that the earlier batches silently read
+  the wrong values. The registry entry is now the old values followed by
+  the new ones, and the batches after the replacement have their indices
+  moved up accordingly: every batch reads correctly against the one
+  registry, but the indices of those batches are no longer the ones in
+  the stream. A replacement that only extends the old dictionary is used
+  as it is. Where an index would not fit its type once moved, or the
+  dictionary is referred to by another dictionary's values, the stream is
+  an `:unsupported` error; the incremental decoder reads all of them. A
+  file with two dictionaries for one id is `:malformed`, as are
+  dictionary Blocks that overlap one another.
 - A batch or array that declares more than 2^31 − 1 rows is an
   `:unsupported` error unless `max_rows:` says otherwise (see below).
 - A dictionary field without an index type reads as signed 32-bit
@@ -149,10 +156,37 @@ say which.
   binary it was decoded from, compacting slices.
 - **`Arrow.validate/2`**, with levels `:basic` (O(arrays)) and `:full`
   (O(rows): offset monotonicity, null counts, dictionary index bounds).
+- **`Arrow.Array.concat/1`** joins arrays of one type end to end — every
+  layout, nested ones and dictionary-encoded columns included, slices
+  too — in time linear in the result.
 - **Incremental stream decoding**: `Arrow.Ipc.Stream.decoder/1`,
   `feed/2`, `finish/1` decode a stream as its bytes arrive, in chunks of
   any size, buffering only the message in progress. Record batch events
-  carry the dictionary registry in effect for that batch.
+  carry the dictionary registry in effect for that batch. Chunks may be
+  tiny: a message is copied once and its metadata parsed once, however
+  many chunks it arrives in.
+- **Lazy streams**: `Arrow.Ipc.Stream.stream!/2` decodes any enumerable
+  of binaries (`File.stream!/2`, a `Stream.resource/3` around a socket)
+  into a lazy enumerable of the decoder's events, raising
+  `Arrow.DecodeError` on a bad or truncated stream;
+  `Arrow.Ipc.Stream.encode_stream/3` encodes an enumerable of record
+  batches into a lazy enumerable of iodata frames, for
+  `Enum.into(File.stream!(path))`; `Arrow.Ipc.File.stream!/1` is a lazy
+  enumerable of the batches of a file, reading one message per batch.
+- **Incremental stream writing**: `Arrow.Ipc.Stream.writer/2`,
+  `write_dictionary/4`, `write_batch/2`, `finish/1`, the same functions
+  as the file writer. It checks that batches have the stream's schema
+  and that their dictionaries have been written, and takes replacement
+  and delta dictionaries between batches.
+- **Delta dictionaries** (`DictionaryBatch` with `isDelta`) are read in
+  streams and files — the dictionary becomes the concatenation of what
+  it was and the delta — and written with the `delta: true` option of
+  `Arrow.Ipc.Stream.dictionary_batch_message_frame/4` and of both
+  writers' `write_dictionary/4`.
+- **Legacy framing in files**: files written before Arrow 0.15, whose
+  messages have no continuation marker, are read, as such streams
+  already were. The `0.14.1` gold files of `arrow-testing` are part of
+  the fixtures suite.
 - **iodata encoders**: `encode_to_iodata/3` on both formats, and frame
   builders that return iodata referencing the caller's buffers. Encoding
   no longer copies buffer contents; `encode/3` flattens once at the end.
@@ -162,7 +196,7 @@ say which.
   `read_dictionaries/1` read the footer and then only the messages asked
   for.
 - **Incremental file writing**: `Arrow.Ipc.File.writer/2`,
-  `write_dictionary/3`, `write_batch/2`, `finish/1`. A file cut short
+  `write_dictionary/4`, `write_batch/2`, `finish/1`. A file cut short
   before `finish/1` is readable as a stream.
 - **Decompression**: record batch and dictionary bodies compressed with
   `LZ4_FRAME` (implemented in Elixir: linked and independent blocks,
@@ -183,8 +217,8 @@ say which.
 
 Measured on Elixir 1.20 / OTP 29, x86-64; before → after.
 
-- Footprint: 136 modules → 17; stripped BEAM size 234 KB → 130 KB;
-  loaded code 1,279 KB → 775 KB, plus Jason's 27 modules and 382 KB
+- Footprint: 136 modules → 17; stripped BEAM size 234 KB → 136 KB;
+  loaded code 1,279 KB → 805 KB, plus Jason's 27 modules and 382 KB
   that are no longer loaded at all.
 - `to_list/2` is linear. A `list<int32>` column of 80,000 rows: 24 s →
   56 ms. A dictionary column of 80,000 rows over 80,000 entries: 7.6 s →

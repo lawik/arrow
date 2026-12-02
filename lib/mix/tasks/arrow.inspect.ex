@@ -84,20 +84,15 @@ defmodule Mix.Tasks.Arrow.Inspect do
   end
 
   defp summarize_stream(path) do
-    summary = %{format: :stream, schema: nil, rows: [], dictionaries: %{}}
-
-    {decoder, summary} =
+    summary =
       path
       |> File.stream!(65_536)
-      |> Enum.reduce({IpcStream.decoder(max_message_size: :infinity), summary}, fn chunk,
-                                                                                   {decoder,
-                                                                                    summary} ->
-        {events, decoder} = ok!(IpcStream.feed(decoder, chunk), path)
-        {decoder, Enum.reduce(events, summary, &note/2)}
-      end)
+      |> IpcStream.stream!(max_message_size: :infinity)
+      |> Enum.reduce(%{format: :stream, schema: nil, rows: [], dictionaries: %{}}, &note/2)
 
-    ok!(IpcStream.finish(decoder), path)
     %{summary | rows: Enum.reverse(summary.rows)}
+  rescue
+    e in Arrow.DecodeError -> Mix.raise("failed to decode #{path}: #{Exception.message(e)}")
   end
 
   defp note({:schema, schema}, summary), do: %{summary | schema: schema}
@@ -110,9 +105,7 @@ defmodule Mix.Tasks.Arrow.Inspect do
 
   defp note(:end_of_stream, summary), do: summary
 
-  defp ok!(:ok, _path), do: :ok
   defp ok!({:ok, value}, _path), do: value
-  defp ok!({:ok, events, decoder}, _path), do: {events, decoder}
 
   defp ok!({:error, %Arrow.DecodeError{} = e}, path),
     do: Mix.raise("failed to decode #{path}: #{Exception.message(e)}")
