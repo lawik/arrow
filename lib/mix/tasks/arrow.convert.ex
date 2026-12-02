@@ -31,7 +31,10 @@ defmodule Mix.Tasks.Arrow.Convert do
   The file format cannot hold a stream that replaces a dictionary
   mid-way; converting such a stream to a file fails. A dictionary that
   only grows (delta dictionaries, or a replacement that starts with the
-  values it replaces) is written to a file as deltas.
+  values it replaces) is written to a file as deltas. A dictionary goes
+  into a file when a record batch follows it (or the stream ends), as it
+  is by then: one that the stream replaces before any batch has used it
+  is written once, and several deltas in a row as one.
   """
 
   use Mix.Task
@@ -171,54 +174,88 @@ defmodule Mix.Tasks.Arrow.Convert do
   defp write_events(events, {out_format, write_opts}, out) do
     mod = if out_format == :file, do: IpcFile, else: IpcStream
 
-    # `dictionaries` is the registry the decoder holds anyway; the bytes
-    # are the same.
-    {writer, _dictionaries, counts} =
-      Enum.reduce(events, {nil, %{}, %{batches: 0, dictionaries: 0}}, fn
-        {:schema, schema}, {nil, dictionaries, counts} ->
+    # `held` is the dictionaries of a file: `:written`, each as the file
+    # has it, and `:pending`, those the stream has sent since, in the
+    # order they first came (see flush/3). They are arrays the decoder
+    # holds anyway.
+    {writer, held, counts} =
+      Enum.reduce(events, {nil, %{written: %{}, pending: []}, %{batches: 0, dictionaries: 0}}, fn
+        {:schema, schema}, {nil, held, counts} ->
           {head, writer} = mod.writer(schema, write_opts)
           write(out, head)
-          {writer, dictionaries, counts}
+          {writer, held, counts}
 
-        {:dictionary, id, values}, {writer, dictionaries, counts} ->
-          {bytes, writer} = write_dictionary(mod, writer, id, values, dictionaries)
-          write(out, bytes)
+        {:dictionary, id, values}, {writer, held, counts} ->
+          counts = %{counts | dictionaries: counts.dictionaries + 1}
 
-          {writer, Map.put(dictionaries, id, values),
-           %{counts | dictionaries: counts.dictionaries + 1}}
+          if mod == IpcFile do
+            pending = List.keystore(held.pending, id, 0, {id, values})
+            {writer, %{held | pending: pending}, counts}
+          else
+            {bytes, writer} = mod.write_dictionary(writer, id, values)
+            write(out, bytes)
+            {writer, held, counts}
+          end
 
-        {:record_batch, batch, _dictionaries}, {writer, dictionaries, counts} ->
+        {:record_batch, batch, _dictionaries}, {writer, held, counts} ->
+          {writer, held} = flush(writer, held, out)
           {bytes, writer} = mod.write_batch(writer, batch)
           write(out, bytes)
-          {writer, dictionaries, %{counts | batches: counts.batches + 1}}
+          {writer, held, %{counts | batches: counts.batches + 1}}
 
         :end_of_stream, acc ->
           acc
       end)
 
+    {writer, _held} = flush(writer, held, out)
     write(out, mod.finish(writer))
     counts
   end
 
   # A stream says "this is dictionary `id` now" as often as it likes. A
-  # file can only add to a dictionary: when the new one starts with the
-  # values of the one before, what was added goes in as a delta (compacted,
-  # as a slice would carry all the values along). Anything else is a
-  # replacement, which the file writer refuses.
-  defp write_dictionary(IpcFile, writer, id, values, %{} = dictionaries)
-       when is_map_key(dictionaries, id) do
-    previous = Map.fetch!(dictionaries, id)
+  # file can only add to a dictionary, so a dictionary is not written as
+  # it arrives but when a record batch needs it (and at the end): what
+  # the stream said in between does not matter, only what the dictionary
+  # is by then.
+  defp flush(writer, %{pending: []} = held, _out), do: {writer, held}
+
+  defp flush(writer, %{written: written, pending: pending}, out) do
+    registry = Map.merge(written, Map.new(pending))
+
+    writer =
+      Enum.reduce(pending, writer, fn {id, values}, writer ->
+        {bytes, writer} = write_dictionary(writer, id, values, written, registry)
+        write(out, bytes)
+        writer
+      end)
+
+    {writer, %{written: registry, pending: []}}
+  end
+
+  # When the new dictionary starts with the values of the one the file
+  # has, what was added goes in as a delta (compacted, as a slice would
+  # carry all the values along). Anything else is a replacement, which
+  # the file writer refuses.
+  #
+  # "Starts with" is a matter of values. But the versions of a dictionary
+  # that the decoder read deltas for are mostly prefixes of one array, or
+  # at least the same bytes, and comparing buffers costs a small fraction
+  # of comparing values: with a batch after every delta this is done for
+  # each of them.
+  defp write_dictionary(writer, id, values, written, registry) when is_map_key(written, id) do
+    previous = Map.fetch!(written, id)
     old = Arrow.Array.length(previous)
     added = Arrow.Array.length(values) - old
 
     grown? =
       added >= 0 and
-        Arrow.Logical.arrays_equal?(
-          Arrow.Array.slice(values, 0, old),
-          previous,
-          dictionaries,
-          dictionaries
-        )
+        (hd(Arrow.Array.prefixes(values, [old])) == previous or
+           Arrow.Logical.arrays_equal?(
+             Arrow.Array.slice(values, 0, old),
+             previous,
+             registry,
+             Map.merge(registry, written)
+           ))
 
     cond do
       not grown? ->
@@ -233,8 +270,8 @@ defmodule Mix.Tasks.Arrow.Convert do
     end
   end
 
-  defp write_dictionary(mod, writer, id, values, _dictionaries),
-    do: mod.write_dictionary(writer, id, values)
+  defp write_dictionary(writer, id, values, _written, _registry),
+    do: IpcFile.write_dictionary(writer, id, values)
 
   defp write(out, iodata) do
     case :file.write(out, iodata) do

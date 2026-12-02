@@ -1104,6 +1104,126 @@ defmodule Arrow.Array do
     end
   end
 
+  @doc false
+  # The first `n` slots of the array for every `n` of `lengths`, which
+  # must be in ascending order, made in one pass.
+  #
+  # Each is `slice(array, 0, n)`, with one difference: what the offsets
+  # of a prefix refer to is cut off at the last of them — the values
+  # buffer of a `:utf8` or `:binary` prefix, and the child of a `:list`
+  # or `:map` prefix, which is a prefix too — where a slice keeps all of
+  # it. A prefix therefore holds nothing of the slots after it (beyond
+  # the bits that share a byte with its own): an encoder writes its
+  # values and no others, and a child that is a dictionary column has no
+  # indices of later slots, which may refer to entries its dictionary did
+  # not have yet when the prefix was the whole array. An offset that does
+  # not lie within the values or the child (possible between the first
+  # and the last where only the `:basic` level of `Arrow.validate/2` has
+  # passed) cuts nothing off.
+  #
+  # `slice/3` counts the nulls of its range, so slicing a long array many
+  # times costs the bitmap times the number of slices. Here every bit is
+  # counted once: the work is linear in the size of the array plus the
+  # number of prefixes times the number of arrays in its tree.
+  #
+  # The incremental stream decoder hands out the versions of a dictionary
+  # that deltas extend as prefixes of one array.
+  @spec prefixes(t(), [non_neg_integer()]) :: [t()]
+  def prefixes(%{dictionary_id: _, indices: indices} = array, lengths),
+    do: indices |> prefixes(lengths) |> Enum.map(&%{array | indices: &1})
+
+  def prefixes(%{type: %{name: :null}, length: total} = array, lengths) do
+    Enum.map(lengths, fn
+      ^total -> array
+      n when n < total -> null(n)
+      n -> slice(array, 0, n)
+    end)
+  end
+
+  def prefixes(%{type: type, length: total} = a, lengths) do
+    buffers =
+      case Type.layout(type) do
+        :bool ->
+          Enum.map(lengths, &%{values: Buffer.slice_bitmap(a.values, 0, &1)})
+
+        :fixed_width ->
+          width = Type.byte_width(type)
+          Enum.map(lengths, &%{values: binary_part(a.values, 0, &1 * width)})
+
+        :variable_binary ->
+          width = offset_width(type)
+
+          Enum.zip_with(lengths, prefix_ends(a, lengths, byte_size(a.values)), fn n, last ->
+            %{
+              offsets: binary_part(a.offsets, 0, (n + 1) * width),
+              values: binary_part(a.values, 0, last)
+            }
+          end)
+
+        :list ->
+          width = offset_width(type)
+          children = prefixes(a.values, prefix_ends(a, lengths, len(a.values)))
+
+          Enum.zip_with(lengths, children, fn n, child ->
+            %{offsets: binary_part(a.offsets, 0, (n + 1) * width), values: child}
+          end)
+
+        :fixed_size_list ->
+          a.values
+          |> prefixes(Enum.map(lengths, &(&1 * type.list_size)))
+          |> Enum.map(&%{values: &1})
+
+        :struct ->
+          a.children
+          |> Enum.map(&prefixes(&1, lengths))
+          |> Enum.reduce(Enum.map(lengths, fn _ -> [] end), fn member, rows ->
+            Enum.zip_with(member, rows, &[&1 | &2])
+          end)
+          |> Enum.map(&%{children: :lists.reverse(&1)})
+      end
+
+    [lengths, prefix_validities(a, lengths), buffers]
+    |> Enum.zip_with(fn
+      [^total, _validity, _buffers] ->
+        a
+
+      [n, {validity, null_count}, buffers] ->
+        Map.merge(%{a | length: n, null_count: null_count, validity: validity}, buffers)
+    end)
+  end
+
+  # The offset at each length, or `limit` where it is not within it.
+  defp prefix_ends(%{type: type, offsets: offsets}, lengths, limit) do
+    kind = offset_kind(type)
+
+    Enum.map(lengths, fn n ->
+      case Buffer.primitive_at(offsets, kind, n) do
+        last when last >= 0 and last <= limit -> last
+        _ -> limit
+      end
+    end)
+  end
+
+  # What slice_validity/3 returns for each prefix.
+  defp prefix_validities(%{validity: validity, null_count: nulls}, lengths)
+       when validity == nil or nulls == 0,
+       do: Enum.map(lengths, fn _ -> {nil, 0} end)
+
+  defp prefix_validities(%{validity: validity}, lengths) do
+    {validities, _counted} =
+      Enum.map_reduce(lengths, {0, 0}, fn n, {from, set} ->
+        # Lengths that do not ascend (offsets that do not, in a child)
+        # are counted from the start.
+        {from, set} = if n < from, do: {0, 0}, else: {from, set}
+        added = Buffer.slice_bitmap(validity, from, n - from)
+        set = set + Buffer.count_set_bits(added, n - from)
+        prefix = if set == n, do: {nil, 0}, else: {Buffer.slice_bitmap(validity, 0, n), n - set}
+        {prefix, {n, set}}
+      end)
+
+    validities
+  end
+
   @doc """
   Folds `fun` over the values of the array, in slot order, without
   building the list of all of them: `fun.(value, acc)` returns the new

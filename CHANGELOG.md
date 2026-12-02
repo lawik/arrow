@@ -149,6 +149,12 @@ say which.
   internally is `Arrow.DecodeError`.
 - See "Decoding" above for the validation that keeps malformed batches
   from reaching code that walks them.
+- With `copy: true`, a nested array whose offsets point outside its
+  child between the first and the last (which the `:basic` level of
+  validation does not look at) is a `:malformed` error. The copy follows
+  those offsets, and what it makes is validated again.
+- The incremental decoder bounds what a chunk full of delta
+  dictionaries costs, see "Delta dictionaries" under "Added".
 
 ### Added
 
@@ -192,9 +198,16 @@ say which.
   it was and the delta — and written with the `delta: true` option of
   `Arrow.Ipc.Stream.dictionary_batch_message_frame/4` and of both
   writers' `write_dictionary/4`. `Arrow.Ipc.Stream.decode/2` and the
-  file readers join a dictionary and its deltas once; the incremental
+  file readers join a dictionary and its deltas once. The incremental
   decoder, whose every event carries the dictionary as it then stands,
-  copies it for each delta.
+  joins once per `feed/2` call: the dictionary after each delta of a
+  chunk is a prefix of one array, sharing its buffers, so the events of
+  a call hold one copy of a dictionary however many deltas the chunk
+  has, and the work of the call is linear in its size. (A call that
+  reads a delta still copies the dictionary: a stream that arrives a
+  delta at a time costs deltas × dictionary.) For streams with deltas,
+  the layout of those arrays depends on how the stream was cut into
+  chunks; their values do not.
 - **Legacy framing in files**: files written before Arrow 0.15, whose
   messages have no continuation marker, are read, as such streams
   already were. The `0.14.1` gold files of `arrow-testing` are part of
@@ -238,7 +251,11 @@ say which.
   incremental decoder), `max_rows:` (rows a batch or array may declare;
   default 2^31 − 1) and `copy:` (copy every buffer out of the input).
 - `mix arrow.inspect` and `mix arrow.convert` work a message at a time
-  and no longer load their input.
+  and no longer load their input. Converting a stream to a file writes
+  a dictionary when a record batch follows it, as it is by then: a
+  dictionary that is replaced before any batch has used it converts
+  (only a replacement of one that batches have used cannot go into a
+  file), and deltas with no batch between them become one.
 - `mix flatbuf.regen` and `mix flatbuf.check` regenerate, and check, the
   metadata codec; CI fails when it drifts from the schemas.
 
@@ -259,9 +276,14 @@ Measured on Elixir 1.20 / OTP 29, x86-64; before → after.
 - `validate: :full` on that batch takes 7.5 ms, of which the UTF-8 check
   is about 4.5 ms.
 - `Arrow.Ipc.Stream.decode/2` on 4,000 one-value deltas to a dictionary
-  of 100,000 strings: 25 ms. (The incremental decoder, which hands out
-  the dictionary as it stands after every delta, takes 3 s for the same
-  stream.)
+  of 100,000 strings (1.4 MB): 20 ms. The incremental decoder, which
+  hands out the dictionary as it stands after every delta, takes 35 ms
+  for the same stream fed in one piece (50 ms with a record batch after
+  every delta), and its 4,003 events hold 1.6 MB of dictionary between
+  them; fed 100 bytes at a time it joins 4,000 times, 0.2 to 0.6 s.
+- `mix arrow.convert` of a stream with 1,000 such deltas, a batch after
+  each, to a file: 50 ms. (It compares buffers before it compares
+  values to tell a dictionary that grew from one that was replaced.)
 - `to_list/2` is linear. A `list<int32>` column of 80,000 rows: 24 s →
   56 ms. A dictionary column of 80,000 rows over 80,000 entries: 7.6 s →
   11 ms. A million `int64`: 492 ms → 72 ms.

@@ -117,7 +117,7 @@ defmodule Arrow.Ipc.Stream do
   - `{:schema, schema}` — once, first.
   - `{:dictionary, id, values}` — a dictionary was defined, replaced or
     extended by a delta. `values` is always the whole dictionary as it now
-    stands.
+    stands (see "Delta dictionaries" below for what that costs).
   - `{:record_batch, batch, dictionaries}` — a record batch, together
     with the dictionary registry in effect *for that batch*. Resolve the
     batch's dictionary columns against this registry (for instance
@@ -138,17 +138,50 @@ defmodule Arrow.Ipc.Stream do
   them: until a message is complete, a chunk costs a constant amount of
   work, and the metadata of a message is parsed once.
 
-  A delta is the exception to "nothing else": it is appended to its
-  dictionary, which makes a new array (`Arrow.Array.concat/1`) — a copy
-  of the whole dictionary for every delta, since every event carries the
-  dictionary as one flat array and the ones handed out before must not
-  change. A stream of many small deltas to a large dictionary costs
-  accordingly, in time and, for a caller that keeps the events, in
-  memory: every `{:dictionary, ...}` event and every registry is a
-  dictionary of its own. With input from a peer that is not trusted,
-  `:max_message_size` and `:max_rows` are what bound the size of a
-  dictionary, and so the cost of a delta. `decode/2`, which returns one
-  registry for the whole stream, joins a dictionary and its deltas once.
+  ### Delta dictionaries
+
+  A delta is the exception to "nothing else". Every event carries a
+  dictionary as one flat array, and the arrays handed out before must
+  not change, so a dictionary that a delta extends is a new array: the
+  old values and the new, joined (`Arrow.Array.concat/1`).
+
+  That is done once per `feed/2` call and dictionary, however many
+  deltas the chunk holds. The deltas of a call are joined to their
+  dictionary together, when the call returns, and what the dictionary
+  was after each of them — in its `{:dictionary, ...}` event and in the
+  registry of the record batches that follow it — is a prefix of the
+  result that shares its buffers. So the events of one call hold, beside
+  the chunk, one array for each dictionary the chunk had deltas for
+  (when the chunk also replaces the dictionary, one before and one
+  after, of which only the first can be larger than the chunk), and the
+  work of the call is linear in the size of those. Two things follow:
+
+  - An earlier version of a dictionary keeps the buffers of the whole
+    one alive, as any sub-binary does. It holds none of the later
+    values: its buffers end where its values do, and an encoder writes
+    only those. `Arrow.Array.copy/1` detaches it.
+  - How a dictionary is laid out depends on how the stream was cut into
+    chunks; what it says does not. Compare the events of two readings by
+    value (`Arrow.Array.to_list/2`, `Arrow.Logical`), not as terms. A
+    stream without deltas yields the same terms however it is cut.
+
+  Across calls nothing is shared: every call that completes at least one
+  delta copies its dictionary once. A stream of `d` deltas to a
+  dictionary of `n` bytes costs `n` per call that completes one — `d *
+  n` when it arrives a message at a time or in smaller pieces, as from a
+  slow socket, though only one copy is alive at a time for a caller that
+  lets go of the events. The time for that is quadratic in the length of
+  such a stream, and nothing short of a dictionary in chunks would change
+  it: with input from a peer that is not trusted, `:max_message_size`
+  and `:max_rows` are what bound the size of a dictionary, and so the
+  cost of a call. `decode/2`, which returns one registry for the whole
+  stream, joins a dictionary and its deltas once.
+
+  A delta whose values cannot be appended — the dictionary would outgrow
+  `:max_rows` or 32-bit offsets, or nested values have offsets that
+  point outside their child (which the `:basic` level of validation does
+  not look for) — is an `:unsupported` error at that message, like any
+  other error after the events before it.
 
   ## Memory: decoded buffers are sub-binaries
 
@@ -525,6 +558,9 @@ defmodule Arrow.Ipc.Stream do
       need: 4,
       message: nil,
       join_deltas: true,
+      joins: %{},
+      open: %{},
+      joined: %{},
       max_message_size: opts[:max_message_size],
       body_opts: opts
     }
@@ -551,11 +587,15 @@ defmodule Arrow.Ipc.Stream do
          %{decoder | pending: [decoder.pending, chunk], pending_size: size + byte_size(chunk)}}
 
       size == 0 ->
-        run(chunk, decoder, [])
+        run(chunk, decoder, [], decoder.dictionaries)
 
       true ->
-        run(IO.iodata_to_binary([decoder.pending, chunk]), decoder, [])
+        run(IO.iodata_to_binary([decoder.pending, chunk]), decoder, [], decoder.dictionaries)
     end
+  rescue
+    # Not expected: what can keep the deltas of this call from being
+    # joined has been checked as each of them arrived.
+    error in Arrow.DecodeError -> {:error, error}
   end
 
   defp feed_events(%{status: :done} = decoder, _chunk), do: {:ok, [], decoder}
@@ -1076,26 +1116,82 @@ defmodule Arrow.Ipc.Stream do
   # again, so feed/2 only collects chunks until then (in a list, flattened
   # once), and the metadata, once parsed, is kept in `:message` so that it
   # is not parsed again when the body has arrived.
-  defp run(bin, decoder, events) do
+  #
+  # `events` are those of this call so far, latest first, and `registry`
+  # is the dictionary registry the call started with: see settle/3.
+  defp run(bin, decoder, events, registry) do
     case step(bin, decoder) do
       {:event, event, rest, decoder} ->
-        run(rest, decoder, [event | events])
+        run(rest, decoder, [event | events], registry)
 
       {:more, need, message} ->
-        {:ok, Enum.reverse(events), stash(%{decoder | message: message}, bin, need)}
+        {events, decoder} = settle(events, decoder, registry)
+        {:ok, events, stash(%{decoder | message: message}, bin, need)}
 
       :end_of_stream when decoder.schema == nil ->
         malformed("stream ended before Schema message")
 
       :end_of_stream ->
-        {:ok, Enum.reverse([:end_of_stream | events]), release(decoder, :done)}
+        {events, decoder} = settle([:end_of_stream | events], decoder, registry)
+        {:ok, events, release(decoder, :done)}
 
       {:error, error} when events == [] ->
         {:error, error}
 
       {:error, error} ->
-        {:ok, Enum.reverse(events), release(decoder, {:failed, error})}
+        {events, decoder} = settle(events, decoder, registry)
+        {:ok, events, release(decoder, {:failed, error})}
     end
+  end
+
+  # The events of one call in stream order, and the decoder as it is
+  # between calls.
+  #
+  # A call that read no delta is done: this is all that a stream without
+  # deltas ever costs.
+  defp settle(events, %{joins: joins} = decoder, _registry) when map_size(joins) == 0,
+    do: {Enum.reverse(events), decoder}
+
+  # A delta is not joined to its dictionary when it is read (see
+  # defer_delta/4): a chunk of many deltas would make as many copies of
+  # the dictionary, all of them alive in the events of the call. Each
+  # dictionary that deltas were read for is joined here, once, and the
+  # states it went through on the way — the dictionary as of every
+  # `{:dictionary, ...}` event and in the registry of every record batch
+  # in between — are prefixes of that one array, which share its buffers.
+  #
+  # The events are then replayed from `registry`, the registry the call
+  # started with, with every stand-in replaced by the array it stands
+  # for. What the replay ends with is the registry of the decoder.
+  defp settle(events, %{joins: joins, open: open} = decoder, registry) do
+    versions =
+      Map.new(joins, fn {key, %{id: id, base: base, pieces: pieces, lengths: lengths}} ->
+        whole = concat_dictionary(id, [base | Enum.reverse(pieces)], max_rows: :infinity)
+        # An empty delta leaves the length as it was.
+        lengths = lengths |> Enum.reverse() |> Enum.dedup()
+        {key, Map.new(Enum.zip(lengths, Arrow.Array.prefixes(whole, lengths)))}
+      end)
+
+    {events, registry} =
+      events
+      |> Enum.reverse()
+      |> Enum.map_reduce(registry, fn
+        {:dictionary, id, %{join: key, length: length}}, registry ->
+          values = versions |> Map.fetch!(key) |> Map.fetch!(length)
+          {{:dictionary, id, values}, Map.put(registry, id, values)}
+
+        {:dictionary, id, values} = event, registry ->
+          {event, Map.put(registry, id, values)}
+
+        {:record_batch, batch, _stand_ins}, registry ->
+          {{:record_batch, batch, registry}, registry}
+
+        event, registry ->
+          {event, registry}
+      end)
+
+    joined = for {id, key} <- open, into: decoder.joined, do: {id, Map.fetch!(joins, key).spans}
+    {events, %{decoder | dictionaries: registry, joins: %{}, open: %{}, joined: joined}}
   end
 
   defp stash(decoder, <<>>, _need), do: %{decoder | pending: [], pending_size: 0, need: 4}
@@ -1208,20 +1304,12 @@ defmodule Arrow.Ipc.Stream do
     {id, values, delta?} = read_dictionary_batch(message, body, decoder.schema, opts)
 
     case decoder do
+      %{join_deltas: true} when delta? ->
+        defer_delta(decoder, id, values, opts)
+
       %{join_deltas: true, dictionaries: dictionaries} ->
-        array =
-          case dictionaries do
-            _dictionaries when not delta? ->
-              values
-
-            %{^id => previous} ->
-              concat_dictionary(id, [previous, values], opts)
-
-            _dictionaries ->
-              no_dictionary_for_delta!(id)
-          end
-
-        {{:dictionary, id, array}, %{decoder | dictionaries: Map.put(dictionaries, id, array)}}
+        decoder = %{end_join(decoder, id) | dictionaries: Map.put(dictionaries, id, values)}
+        {{:dictionary, id, values}, decoder}
 
       # For decode/2, which joins the pieces itself (see collect/2). All
       # this decoder needs of a dictionary is its length, to check the
@@ -1244,6 +1332,173 @@ defmodule Arrow.Ipc.Stream do
 
   defp handle_message(%{header: other}, _body, _decoder),
     do: malformed!("unexpected Message header variant: #{header_name(other)}")
+
+  # A dictionary that is defined anew is no longer one that deltas of
+  # this call extend, nor one this decoder has joined.
+  defp end_join(%{open: open, joined: joined} = decoder, id)
+       when is_map_key(open, id) or is_map_key(joined, id),
+       do: %{decoder | open: Map.delete(open, id), joined: Map.delete(joined, id)}
+
+  defp end_join(decoder, _id), do: decoder
+
+  # A delta for dictionary `id`, held back until the end of the call
+  # (see settle/3). In `:joins`, under a key of its own, is what will be
+  # joined then: the dictionary the first delta of the call found, the
+  # deltas since, and the length after each of them. `:open` has the key
+  # of the join each dictionary id is in, until the dictionary is
+  # replaced.
+  #
+  # Until then a stand-in is what the event and the registry hold: a null
+  # array of the length the dictionary now has — which is all the decoder
+  # needs of a dictionary, to check the indices of the batches against at
+  # the :full level — marked with the key of its join.
+  #
+  # Everything that can keep the pieces from being joined is checked
+  # here, so that the error is that of this message: the length the
+  # dictionary grows to, offsets that would outgrow 32 bits (`:spans`
+  # adds them up), and offsets that lead nowhere, which the :basic level
+  # of validation lets through inside nested values (see joinable!/3).
+  defp defer_delta(
+         %{dictionaries: dictionaries, joins: joins, open: open} = decoder,
+         id,
+         values,
+         opts
+       ) do
+    join =
+      case {open, dictionaries} do
+        {%{^id => key}, _dictionaries} ->
+          Map.fetch!(joins, key)
+
+        {_open, %{^id => base}} ->
+          length = Arrow.Array.length(base)
+
+          join = %{
+            key: map_size(joins),
+            id: id,
+            base: base,
+            pieces: [],
+            lengths: [],
+            length: length
+          }
+
+          case decoder.joined do
+            %{^id => spans} -> Map.put(join, :spans, spans)
+            _ -> Map.put(join, :spans, nil)
+          end
+
+        _ ->
+          no_dictionary_for_delta!(id)
+      end
+
+    length = check_rows!(id, join.length + Arrow.Array.length(values), opts)
+
+    join =
+      case join do
+        %{spans: nil, base: base} ->
+          base = joinable!(id, base, opts)
+          %{join | base: base, spans: spans(base, 0, Arrow.Array.length(base))}
+
+        join ->
+          join
+      end
+
+    piece = joinable!(id, values, opts)
+    spans = add_spans!(id, join.spans, spans(piece, 0, Arrow.Array.length(piece)))
+
+    join = %{
+      join
+      | pieces: [piece | join.pieces],
+        lengths: [length | join.lengths],
+        length: length,
+        spans: spans
+    }
+
+    stand_in = Map.put(Arrow.Array.null(length), :join, join.key)
+
+    {{:dictionary, id, stand_in},
+     %{
+       decoder
+       | dictionaries: Map.put(dictionaries, id, stand_in),
+         joins: Map.put(joins, join.key, join),
+         open: Map.put(open, id, join.key)
+     }}
+  end
+
+  # The array as Arrow.Array.concat/1 can take it for a piece: one whose
+  # offsets, at every depth, stay within what they refer to.
+  #
+  # The first and last offset of every array have been validated, which
+  # is all that joining an array without children reads. Joining nested
+  # arrays also follows the offsets in between, into the children — and
+  # only the :full level has checked those. A nested array is therefore
+  # compacted (Arrow.Array.copy/1, which follows the same offsets, and
+  # raises where they leave their child), after which each array in it is
+  # exactly what its parent refers to, and validated again. With `copy:
+  # true` the body decoder has done both.
+  defp joinable!(id, %{type: type} = array, opts) do
+    if Arrow.Type.layout(type) in [:list, :fixed_size_list, :struct] and opts[:copy] != true do
+      compact = Arrow.Array.copy(array)
+
+      case Arrow.validate(compact) do
+        :ok -> compact
+        {:error, reason} -> unsupported!("dictionary #{id} cannot be extended: #{reason}")
+      end
+    else
+      array
+    end
+  rescue
+    error in ArgumentError ->
+      unsupported!("dictionary #{id} cannot be extended: #{error.message}")
+  end
+
+  # What slots `from..from + count - 1` of the array, and of the arrays
+  # below it, add to each 32-bit offsets buffer of a concatenation: the
+  # number of bytes, or of child slots, they span. In the order of the
+  # array tree, as Arrow.Array.concat/1 walks it.
+  defp spans(%{dictionary_id: _}, _from, _count), do: []
+
+  defp spans(%{type: type} = array, from, count) do
+    case Arrow.physical(type) do
+      {:variable_binary, 4} ->
+        {_first, span} = offset_span(array, :int32, from, count)
+        [span]
+
+      {:list, width} ->
+        kind = if width == 4, do: :int32, else: :int64
+        {first, span} = offset_span(array, kind, from, count)
+        below = spans(array.values, first, span)
+        if width == 4, do: [span | below], else: below
+
+      {:fixed_size_list, size} ->
+        spans(array.values, from * size, count * size)
+
+      {:struct, nil} ->
+        Enum.flat_map(array.children, &spans(&1, from, count))
+
+      _other ->
+        []
+    end
+  end
+
+  defp offset_span(_array, _kind, _from, 0), do: {0, 0}
+
+  defp offset_span(%{offsets: offsets}, kind, from, count) do
+    first = Arrow.Buffer.primitive_at(offsets, kind, from)
+    {first, Arrow.Buffer.primitive_at(offsets, kind, from + count) - first}
+  end
+
+  defp add_spans!(id, spans, added) do
+    Enum.zip_with(spans, added, fn span, more ->
+      if span + more > 0x7FFFFFFF do
+        unsupported!(
+          "dictionary #{id} cannot be extended: offsets up to #{span + more} do not fit " <>
+            "32 bits; use the large_ variant of the type"
+        )
+      end
+
+      span + more
+    end)
+  end
 
   @spec no_dictionary_for_delta!(term()) :: no_return()
   defp no_dictionary_for_delta!(id),

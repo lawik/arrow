@@ -188,4 +188,94 @@ defmodule Mix.Tasks.Arrow.IncrementalTest do
     assert {:ok, payload} = IpcFile.decode(File.read!(out_path))
     assert rows(payload) == [["a", "b"], ["b"]]
   end
+
+  @tag :tmp_dir
+  test "convert writes a dictionary to a file as it is when a batch needs it", %{tmp_dir: tmp} do
+    in_path = Path.join(tmp, "early.stream")
+    out_path = Path.join(tmp, "early.arrow")
+    frame = fn result -> elem(result, 0) end
+
+    dictionary = fn values, opts ->
+      frame.(Stream.dictionary_batch_message_frame(0, utf8(values), schema(), opts))
+    end
+
+    # Replaced before any batch has used it, and again, and extended, between two batches.
+    File.write!(in_path, [
+      frame.(Stream.schema_message_frame(schema())),
+      dictionary.(["a", "b"], []),
+      dictionary.(["X", "Y", "Z"], []),
+      frame.(Stream.record_batch_message_frame(batch([2, 1, 0]))),
+      dictionary.(["no"], []),
+      dictionary.(["X", "Y", "Z", "W"], []),
+      dictionary.(["V"], delta: true),
+      frame.(Stream.record_batch_message_frame(batch([4, 3, 0]))),
+      dictionary.(["U"], delta: true),
+      Stream.eos()
+    ])
+
+    assert run("arrow.convert", [in_path, out_path]) =~ "2 batch(es), 6 dictionary(ies)"
+
+    assert {:ok, reader} = IpcFile.open(out_path)
+    # The dictionary, what the second batch needs of it, and what came after.
+    assert length(reader.dictionaries) == 3
+    :ok = IpcFile.close(reader)
+
+    assert {:ok, payload} = IpcFile.decode(File.read!(out_path), validate: :full)
+    assert rows(payload) == [["Z", "Y", "X"], ["V", "W", "X"]]
+    assert Array.to_list(payload.dictionaries[0]) == ["X", "Y", "Z", "W", "V", "U"]
+
+    # A replacement of what a batch has used is still refused.
+    File.write!(in_path, [
+      frame.(Stream.schema_message_frame(schema())),
+      dictionary.(["a", "b"], []),
+      frame.(Stream.record_batch_message_frame(batch([0]))),
+      dictionary.(["c"], []),
+      Stream.eos()
+    ])
+
+    assert_raise Mix.Error, ~r/does not allow replacing a dictionary/, fn ->
+      Mix.Task.rerun("arrow.convert", [in_path, out_path])
+    end
+  end
+
+  @tag :tmp_dir
+  test "convert to a file does not read a dictionary's values at every delta", %{tmp_dir: tmp} do
+    in_path = Path.join(tmp, "deltas.stream")
+    out_path = Path.join(tmp, "deltas.arrow")
+    frame = fn result -> elem(result, 0) end
+    words = fn range -> utf8(Enum.map(range, &"value #{&1}")) end
+    size = 20_000
+    deltas = 300
+
+    File.write!(in_path, [
+      frame.(Stream.schema_message_frame(schema())),
+      frame.(Stream.dictionary_batch_message_frame(0, words.(1..size), schema())),
+      for i <- 1..deltas do
+        [
+          frame.(Stream.record_batch_message_frame(batch([0, 1]))),
+          frame.(
+            Stream.dictionary_batch_message_frame(0, words.((size + i)..(size + i)), schema(),
+              delta: true
+            )
+          )
+        ]
+      end,
+      Stream.eos()
+    ])
+
+    {:reductions, before} = Process.info(self(), :reductions)
+    assert run("arrow.convert", [in_path, out_path]) =~ "300 batch(es), 301 dictionary(ies)"
+    {:reductions, after_} = Process.info(self(), :reductions)
+
+    # Comparing the values of 20,000 strings with those before, as lists,
+    # is some 400,000 reductions for each delta.
+    assert after_ - before < deltas * 40_000
+
+    assert {:ok, reader} = IpcFile.open(out_path)
+    assert length(reader.dictionaries) == 301
+    :ok = IpcFile.close(reader)
+    assert {:ok, %{dictionaries: %{0 => dictionary}}} = IpcFile.decode(File.read!(out_path))
+    assert Array.length(dictionary) == size + deltas
+    assert Array.at(dictionary, size + deltas - 1) == "value #{size + deltas}"
+  end
 end

@@ -551,6 +551,118 @@ defmodule Arrow.ArrayValuesTest do
       end
     end
 
+    # A slice whose values and child arrays are cut off at its last
+    # offset, at every depth.
+    defp trimmed(%{type: %{name: name}, offsets: offsets, values: values, length: n} = a) do
+      bits = if name in [:large_utf8, :large_binary, :large_list], do: 64, else: 32
+      skip = n * div(bits, 8)
+      <<_::binary-size(^skip), last::little-size(^bits), _::binary>> = offsets
+
+      if is_binary(values),
+        do: %{a | values: binary_part(values, 0, last)},
+        else: %{a | values: trimmed(Array.slice(values, 0, last))}
+    end
+
+    defp trimmed(%{values: %{} = child} = a), do: %{a | values: trimmed(child)}
+    defp trimmed(%{children: children} = a), do: %{a | children: Enum.map(children, &trimmed/1)}
+    defp trimmed(a), do: a
+
+    test "prefixes/2 is slice(array, 0, n) for every n, cut off at its last offset" do
+      lengths = [0, 0, 1, 5, 8, 8, 9, 13, 16, 17, 21, 21]
+
+      for {label, type, gen} <- cases(),
+          nulls <- [true, false] do
+        values =
+          for i <- 0..20, do: if(nulls and rem(i, 4) == 1, do: nil, else: gen.(i * 13))
+
+        array = Array.from_list(type, values)
+        # A source that is itself a slice: offsets and child arrays that
+        # do not start at zero, and a re-packed bitmap.
+        slice = Array.slice(Array.concat([array, array]), 3, 21)
+
+        for source <- [array, slice] do
+          prefixes = Array.prefixes(source, lengths)
+          slices = Enum.map(lengths, &Array.slice(source, 0, &1))
+
+          assert Enum.drop(prefixes, -2) == slices |> Enum.drop(-2) |> Enum.map(&trimmed/1), label
+          # The whole array is the array.
+          assert Enum.take(prefixes, -2) == [source, source], label
+          assert Enum.map(prefixes, &Array.to_list/1) == Enum.map(slices, &Array.to_list/1), label
+
+          for prefix <- prefixes do
+            assert Arrow.validate(prefix, level: :full) == :ok, label
+          end
+        end
+
+        assert Array.prefixes(array, []) == []
+      end
+
+      # Nulls only at the far end: the prefixes before them have no bitmap.
+      late = Array.from_list(Type.int32(), Enum.to_list(1..19) ++ [nil, 21])
+
+      assert [%{validity: nil, null_count: 0}, %{validity: <<_, _, _>>, null_count: 1}, ^late] =
+               Array.prefixes(late, [19, 20, 21])
+
+      {indices, dictionary} = Array.dictionary_from_list(Type.utf8(), ["a", "b", nil, "a"])
+      column = Array.dictionary(1, indices)
+
+      assert Array.prefixes(column, [1, 3, 4]) == Enum.map([1, 3, 4], &Array.slice(column, 0, &1))
+
+      assert column |> Array.prefixes([3]) |> hd() |> Array.to_list(%{1 => dictionary}) ==
+               ["a", "b", nil]
+
+      assert Array.prefixes(Array.null(4), [0, 2, 4]) ==
+               [Array.null(0), Array.null(2), Array.null(4)]
+
+      # A prefix has nothing of the slots after it: no child slots, no
+      # bytes.
+      item = Arrow.field("item", Type.utf8())
+      lists = Arrow.field("l", Type.list(), children: [item])
+      array = Array.from_list(lists, [["a", "bc"], ["d"], ["e", "f", "g"]])
+
+      assert [%{values: %{length: 0, values: ""}}, %{values: %{length: 3, values: "abcd"}}] =
+               Array.prefixes(array, [0, 2])
+
+      assert %{values: %{length: 6, values: "abcdefg"}} = Array.slice(array, 0, 2)
+
+      # Offsets that lead nowhere (the :basic level checks the first and
+      # the last) cut nothing off.
+      strings =
+        Array.new(Type.utf8(),
+          length: 3,
+          offsets: <<0::little-32, 100::little-32, -5::little-signed-32, 3::little-32>>,
+          values: "xyz"
+        )
+
+      assert Array.prefixes(strings, [1, 2, 3]) ==
+               Enum.map([1, 2, 3], &Array.slice(strings, 0, &1))
+    end
+
+    test "prefixes/2 counts every validity bit once, however many prefixes there are" do
+      # 4,000 prefixes of 400,000 slots with nulls. Slicing each of them
+      # counts 800 million bits in all, some 100 million reductions.
+      values = :binary.copy(<<0::32>>, 400_000)
+      validity = :binary.copy(<<0b11110111>>, 50_000)
+
+      array =
+        Array.new(Type.int32(),
+          length: 400_000,
+          null_count: 50_000,
+          validity: validity,
+          values: values
+        )
+
+      lengths = Enum.map(1..4000, &(&1 * 100))
+
+      {:reductions, before} = Process.info(self(), :reductions)
+      prefixes = Array.prefixes(array, lengths)
+      {:reductions, after_} = Process.info(self(), :reductions)
+
+      assert after_ - before < 2_000_000
+      assert List.last(prefixes) == array
+      assert Enum.at(prefixes, 1233) == Array.slice(array, 0, 123_400)
+    end
+
     test "value buffers are shared, bitmaps re-packed only off a byte boundary" do
       array = Array.from_list(Type.int32(), [1, nil, 3, 4, 5, 6, 7, 8, nil, 10, 11, 12])
 

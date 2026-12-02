@@ -304,19 +304,25 @@ decoder =
 Two costs these limits bound only indirectly:
 
 - **Delta dictionaries.** The incremental decoder hands out every
-  dictionary as one flat array, so each delta message makes a new array
-  the size of the whole dictionary: a peer can have the device copy a
-  dictionary of up to `max_message_size` (and more, as deltas add up to
-  `max_rows` values) once per delta message of a hundred bytes — and
-  the events of one `feed/2` call are returned together, so a chunk full
-  of deltas comes back as that many dictionaries at once (4,000 deltas
-  to a 1.4 MB dictionary, a 2.8 MB stream fed in one piece: 5.7 GB).
+  dictionary as one flat array, so a dictionary that a delta extends is
+  a new array the size of the whole dictionary. It makes one per
+  `feed/2` call, not one per delta: the deltas in a chunk are joined to
+  their dictionary together, and the dictionary as of each event is a
+  prefix of the result that shares its buffers. The events of a call
+  hold the chunk and one array per dictionary that had deltas in it, and
+  the work is linear in those (4,000 deltas of one value to a 1.4 MB
+  dictionary, each followed by a record batch — a 2.8 MB stream fed in
+  one piece: 8,003 events that hold 1.6 MB of dictionary between them,
+  in 50 ms). What remains is the copy per call: a peer that sends the
+  deltas one to a chunk — or a transport that delivers them that way —
+  has the device copy a dictionary of up to `max_message_size` (and
+  more, as deltas add up to `max_rows` values) once per delta message
+  of a hundred bytes. The same stream fed 100 bytes at a time is 4,000
+  copies of 1.4 MB, 0.2 to 0.6 s, with one of them alive at a time.
   Where dictionaries come from outside, keep `max_message_size` and
-  `max_rows` small, feed chunks of a size the device can afford
-  (the events of a chunk hold at most one dictionary per delta message
-  in it), and do not hold on to the `{:dictionary, ...}` events or
-  registries of earlier batches. `Arrow.Ipc.Stream.decode/2` and the
-  file readers join a dictionary and its deltas once, whatever their
+  `max_rows` small, and do not hold on to the `{:dictionary, ...}`
+  events or registries of earlier calls. `Arrow.Ipc.Stream.decode/2` and
+  the file readers join a dictionary and its deltas once, whatever their
   number.
 - **Whole-input decoding of compressed data.**
   `Arrow.Ipc.Stream.decode/2` and `Arrow.Ipc.File.decode/2` return
@@ -341,9 +347,10 @@ Two costs these limits bound only indirectly:
   and streams and files may extend one with a *delta*. Both are read,
   and both can be written (`delta: true`). The incremental decoder hands
   every batch the registry in effect for it; a delta makes a new
-  dictionary array (`Arrow.Array.concat/1`) and leaves the registries
-  handed out earlier as they were. `decode/2` and the file readers join
-  a dictionary and all its deltas once.
+  dictionary array (`Arrow.Array.concat/1`, once for all the deltas of a
+  `feed/2` call) and leaves the registries handed out earlier as they
+  were. `decode/2` and the file readers join a dictionary and all its
+  deltas once.
   `Arrow.Ipc.Stream.decode/2` returns one registry for the whole stream:
   where a dictionary was replaced after batches used it, the entry is
   the old values followed by the new, and the batches after the
@@ -407,12 +414,14 @@ compression and decompression.
   legacy frame format are rejected. The LZ4 compressor is the fast,
   greedy one (no high-compression mode), and it runs on the BEAM: see
   "Footprint and speed" for what that costs.
-- In the incremental stream decoder every delta `DictionaryBatch` copies
-  its dictionary (each event carries a new, flat array), so a stream of
-  many small deltas to a large dictionary is slow to read that way, and
-  costly to keep the events of. `decode/2` and the file readers join
-  once. A dictionary that grows in place is not something BEAM binaries
-  offer without the data model becoming chunked.
+- In the incremental stream decoder every `feed/2` call that reads a
+  delta `DictionaryBatch` copies its dictionary (each event carries a
+  flat array; the deltas of one call share a copy). A stream of many
+  small deltas to a large dictionary that arrives a delta at a time is
+  slow to read that way: the time is the number of such calls times the
+  size of the dictionary. `decode/2` and the file readers join once. A
+  dictionary that grows in place is not something BEAM binaries offer
+  without the data model becoming chunked.
 - `Arrow.Ipc.Stream.decode/2` rejects a dictionary replacement after a
   batch in the two cases named under "Format notes"; the incremental
   decoder reads them.

@@ -271,7 +271,7 @@ defmodule Arrow.Ipc.Body do
     {array, rest} = decode_array(field, {nodes, buffers}, body)
     check_consumed!(rest)
     check_decoded!(array, [field: field] ++ validate_opts(opts))
-    if opts[:copy], do: Arrow.Array.copy(array), else: array
+    if opts[:copy], do: copy!(array, &Arrow.Array.copy/1, field: field), else: array
   end
 
   @doc """
@@ -300,7 +300,11 @@ defmodule Arrow.Ipc.Body do
     check_consumed!(rest)
     batch = %{schema: schema, length: length, columns: columns}
     check_decoded!(batch, validate_opts(opts))
-    if opts[:copy], do: %{batch | columns: Enum.map(columns, &Arrow.Array.copy/1)}, else: batch
+
+    if opts[:copy],
+      do:
+        copy!(batch, &%{&1 | columns: Enum.map(&1.columns, fn c -> Arrow.Array.copy(c) end)}, []),
+      else: batch
   end
 
   ## ---------------------------------------------------------------------
@@ -503,6 +507,23 @@ defmodule Arrow.Ipc.Body do
       :ok -> :ok
       {:error, reason} -> malformed!(reason)
     end
+  end
+
+  # A copy is compact: it follows the offsets of a nested array into its
+  # child, which the :basic level of validation has not looked at beyond
+  # the first and the last. Offsets that leave the child are found here
+  # (the copy raises, or is not a valid array), not returned.
+  defp copy!(subject, copy, validate_opts) do
+    copied =
+      try do
+        copy.(subject)
+      rescue
+        error in ArgumentError ->
+          malformed!("the offsets of a nested array leave its child: " <> error.message)
+      end
+
+    check_decoded!(copied, validate_opts)
+    copied
   end
 
   defp check_consumed!({[], []}), do: :ok
